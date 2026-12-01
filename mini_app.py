@@ -69,8 +69,16 @@ def register_handlers(bot):
     def dashboard_command(message):
         open_dashboard(bot, message)
 
+    @bot.message_handler(commands=["cekpesanan"])
+    def order_command(message):
+        open_dashboard(bot, message, view="cek-pesanan")
 
-def open_dashboard(bot, message, *, check_order=False):
+    @bot.message_handler(commands=["pantauan"])
+    def watch_command(message):
+        open_dashboard(bot, message, view="pantauan")
+
+
+def open_dashboard(bot, message, *, view=None):
     url = dashboard_url()
     if not url:
         bot.reply_to(message, "Dashboard belum dikonfigurasi.")
@@ -85,13 +93,17 @@ def open_dashboard(bot, message, *, check_order=False):
             return
         label = "Buka Dashboard"
         description = "Cari stok, pantau varian, buat katalog, dan hitung harga jual di dashboard."
-        if check_order:
+        if view:
             parts = urlsplit(url)
             params = dict(parse_qsl(parts.query, keep_blank_values=True))
-            params["view"] = "cek-pesanan"
+            params["view"] = view
             url = parts._replace(query=urlencode(params)).geturl()
-            label = "Buka Cek Pesanan"
-            description = "Tempel chat pembeli untuk cek stok dan harga beberapa varian sekaligus."
+            if view == "cek-pesanan":
+                label = "Buka Cek Pesanan"
+                description = "Tempel chat pembeli untuk cek stok dan harga beberapa varian sekaligus."
+            elif view == "pantauan":
+                label = "Buka Pantauan"
+                description = "Lihat varian yang kamu pantau dan riwayat restocknya."
         keyboard = types.InlineKeyboardMarkup().add(types.InlineKeyboardButton(label, web_app=types.WebAppInfo(url)))
         bot.reply_to(message, description, reply_markup=keyboard)
 

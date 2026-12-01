@@ -1234,8 +1234,11 @@ if (demo) {
     telegram.ready();
     telegram.expand();
 }
-if (new URLSearchParams(window.location.search).get("view") === "cek-pesanan") {
+const initialView = new URLSearchParams(window.location.search).get("view");
+if (initialView === "cek-pesanan") {
     changeView("catalog");
     chooseCatalogTool(true);
+} else if (initialView === "pantauan") {
+    changeView("watch");
 }
 load();

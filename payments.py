@@ -593,6 +593,7 @@ def retry_admin_notifications(bot):
 def _set_command_menu(bot) -> None:
     commands = [
         types.BotCommand("start", "Mulai / buka menu"),
+        types.BotCommand("menu", "Tampilkan tombol menu utama"),
         types.BotCommand("cari", "Cari stok produk"),
         types.BotCommand("baru", "Produk baru"),
         types.BotCommand("restock", "Produk restock"),
@@ -609,7 +610,11 @@ def _set_command_menu(bot) -> None:
         types.BotCommand("help", "Bantuan"),
     ]
     if config.MINI_APP_URL:
-        commands.insert(1, types.BotCommand("dashboard", "Buka Dashboard stok"))
+        commands[2:2] = [
+            types.BotCommand("dashboard", "Buka Dashboard stok"),
+            types.BotCommand("cekpesanan", "Cek pesanan di Mini App"),
+            types.BotCommand("pantauan", "Buka pantauan stok"),
+        ]
     try:
         bot.set_my_commands(commands)
     except Exception as exc:
@@ -680,15 +685,125 @@ def send_invoice_info(bot, chat_id: int, reply_to=None) -> None:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 
+def show_admin_payments(bot, message):
+    if not _is_admin_user(message.chat.id):
+        return
+    try:
+        rows = waiting_payments(15)
+    except Exception as exc:
+        bot.reply_to(message, f"⚠️ Gagal membaca pembayaran: {exc}")
+        return
+    if not rows:
+        bot.reply_to(message, "✅ Tidak ada pembayaran yang menunggu verifikasi.")
+        return
+    lines = ["🕒 <b>MENUNGGU VERIFIKASI</b>"]
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for p in rows:
+        invoice = p["invoice"]
+        lines.append(
+            f"• <code>{invoice}</code> | {p.get('plan_name') or p.get('plan_code') or '-'} | {_format_rupiah(int(p['amount']))} | ID <code>{p['chat_id']}</code>"
+        )
+        markup.row(
+            types.InlineKeyboardButton(f"✅ {invoice}", callback_data=f"pay_approve:{invoice}"),
+            types.InlineKeyboardButton(f"❌ {invoice}", callback_data=f"pay_reject:{invoice}"),
+        )
+    bot.reply_to(message, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
+
+
+def show_admin_plans(bot, message):
+    if not _is_admin_user(message.chat.id):
+        return
+    try:
+        plans = get_all_plans()
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        for p in plans:
+            target = 0 if p.get("is_active") else 1
+            label = "⛔ Nonaktifkan" if p.get("is_active") else "✅ Aktifkan"
+            markup.add(types.InlineKeyboardButton(f"{label} {p['code']}", callback_data=f"plan_toggle:{p['code']}:{target}"))
+        bot.reply_to(message, _admin_plan_text(plans), parse_mode="HTML", reply_markup=markup)
+    except Exception as exc:
+        bot.reply_to(message, f"⚠️ Gagal membaca paket: {exc}")
+
+
+def add_admin_plan(bot, message, raw):
+    if not _is_admin_user(message.chat.id):
+        return
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) != 4:
+        bot.reply_to(message, "Format: /paketadd kode|Nama Paket|hari|harga\nContoh: /paketadd pro90|Pro 90 Hari|90|65000")
+        return
+    try:
+        plan = add_plan(parts[0], parts[1], int(parts[2]), int(parts[3]))
+        bot.reply_to(message, f"✅ Paket <b>{plan['name']}</b> ditambahkan: {plan['duration_days']} hari / {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
+    except Exception as exc:
+        bot.reply_to(message, f"❌ Gagal tambah paket: {exc}")
+
+
+def edit_admin_plan(bot, message, raw):
+    if not _is_admin_user(message.chat.id):
+        return
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) != 4:
+        bot.reply_to(message, "Format: /paketedit kode|Nama Paket|hari|harga\nContoh: /paketedit pro30|Pro Bulanan|30|30000")
+        return
+    try:
+        old = get_plan(parts[0])
+        if not old:
+            bot.reply_to(message, "❌ Kode paket tidak ditemukan.")
+            return
+        plan = replace_plan(parts[0], parts[1], int(parts[2]), int(parts[3]), old.get("plan_type") or "pro", int(old.get("sort_order") or 100))
+        bot.reply_to(message, f"✅ Paket <b>{plan['name']}</b> diperbarui: {plan['duration_days']} hari / {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
+    except Exception as exc:
+        bot.reply_to(message, f"❌ Gagal edit paket: {exc}")
+
+
+def show_qris_diagnostics(bot, message):
+    if not _is_admin_user(message.chat.id):
+        return
+
+    raw = QRIS_STATIC_PAYLOAD or ""
+    clean = _clean_qris_payload(raw)
+    length = len(clean)
+
+    if length == 0:
+        bot.reply_to(message, "⚠️ QRIS_STATIC_PAYLOAD kosong!")
+        return
+
+    first_12 = clean[:12]
+    last_12 = clean[-12:]
+    starts_000201 = "Ya" if clean.startswith("000201") else "Tidak"
+
+    try:
+        validate_static_qris(clean)
+        val_result = "VALID"
+    except Exception as e:
+        val_result = f"ERROR: {e}"
+
+    reply = (
+        "🛠️ <b>QRIS DEBUG INFO</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Panjang Payload (setelah dibersihkan): {length} (Target: 196)\n"
+        f"Awalan 000201: {starts_000201}\n"
+        f"12 Karakter Pertama: <code>{first_12}</code>\n"
+        f"12 Karakter Terakhir: <code>{last_12}</code>\n\n"
+        f"Validasi Format: <b>{val_result}</b>"
+    )
+    bot.reply_to(message, reply, parse_mode="HTML")
+
+
+def show_subscription(bot, message):
+    try:
+        _send_plans_menu(bot, message.chat.id, reply_to=message)
+    except Exception as exc:
+        bot.reply_to(message, f"⚠️ Gagal membuka paket: {exc}")
+
+
 def register_handlers(bot) -> None:
     _set_command_menu(bot)
 
     @bot.message_handler(commands=["langganan", "subscribe", "bayar"])
     def handle_subscription(message):
-        try:
-            _send_plans_menu(bot, message.chat.id, reply_to=message)
-        except Exception as exc:
-            bot.reply_to(message, f"⚠️ Gagal membuka paket: {exc}")
+        show_subscription(bot, message)
 
     @bot.message_handler(commands=["tagihan"])
     def handle_invoice(message):
@@ -696,78 +811,20 @@ def register_handlers(bot) -> None:
 
     @bot.message_handler(commands=["payments"])
     def handle_admin_payments(message):
-        if not _is_admin_user(message.chat.id):
-            return
-        try:
-            rows = waiting_payments(15)
-        except Exception as exc:
-            bot.reply_to(message, f"⚠️ Gagal membaca pembayaran: {exc}")
-            return
-        if not rows:
-            bot.reply_to(message, "✅ Tidak ada pembayaran yang menunggu verifikasi.")
-            return
-        lines = ["🕒 <b>MENUNGGU VERIFIKASI</b>"]
-        markup = types.InlineKeyboardMarkup(row_width=2)
-        for p in rows:
-            invoice = p["invoice"]
-            lines.append(
-                f"• <code>{invoice}</code> | {p.get('plan_name') or p.get('plan_code') or '-'} | {_format_rupiah(int(p['amount']))} | ID <code>{p['chat_id']}</code>"
-            )
-            markup.row(
-                types.InlineKeyboardButton(f"✅ {invoice}", callback_data=f"pay_approve:{invoice}"),
-                types.InlineKeyboardButton(f"❌ {invoice}", callback_data=f"pay_reject:{invoice}"),
-            )
-        bot.reply_to(message, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
+        show_admin_payments(bot, message)
 
     # ---------------- Admin dynamic plan management ----------------
     @bot.message_handler(commands=["paketadmin", "paketlist"])
     def handle_plan_admin(message):
-        if not _is_admin_user(message.chat.id):
-            return
-        try:
-            plans = get_all_plans()
-            markup = types.InlineKeyboardMarkup(row_width=2)
-            for p in plans:
-                target = 0 if p.get("is_active") else 1
-                label = "⛔ Nonaktifkan" if p.get("is_active") else "✅ Aktifkan"
-                markup.add(types.InlineKeyboardButton(f"{label} {p['code']}", callback_data=f"plan_toggle:{p['code']}:{target}"))
-            bot.reply_to(message, _admin_plan_text(plans), parse_mode="HTML", reply_markup=markup)
-        except Exception as exc:
-            bot.reply_to(message, f"⚠️ Gagal membaca paket: {exc}")
+        show_admin_plans(bot, message)
 
     @bot.message_handler(commands=["paketadd"])
     def handle_plan_add(message):
-        if not _is_admin_user(message.chat.id):
-            return
-        raw = message.text.partition(" ")[2].strip()
-        parts = [p.strip() for p in raw.split("|")]
-        if len(parts) != 4:
-            bot.reply_to(message, "Format: /paketadd kode|Nama Paket|hari|harga\nContoh: /paketadd pro90|Pro 90 Hari|90|65000")
-            return
-        try:
-            plan = add_plan(parts[0], parts[1], int(parts[2]), int(parts[3]))
-            bot.reply_to(message, f"✅ Paket <b>{plan['name']}</b> ditambahkan: {plan['duration_days']} hari / {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
-        except Exception as exc:
-            bot.reply_to(message, f"❌ Gagal tambah paket: {exc}")
+        add_admin_plan(bot, message, message.text.partition(" ")[2].strip())
 
     @bot.message_handler(commands=["paketedit"])
     def handle_plan_edit(message):
-        if not _is_admin_user(message.chat.id):
-            return
-        raw = message.text.partition(" ")[2].strip()
-        parts = [p.strip() for p in raw.split("|")]
-        if len(parts) != 4:
-            bot.reply_to(message, "Format: /paketedit kode|Nama Paket|hari|harga\nContoh: /paketedit pro30|Pro Bulanan|30|30000")
-            return
-        try:
-            old = get_plan(parts[0])
-            if not old:
-                bot.reply_to(message, "❌ Kode paket tidak ditemukan.")
-                return
-            plan = replace_plan(parts[0], parts[1], int(parts[2]), int(parts[3]), old.get("plan_type") or "pro", int(old.get("sort_order") or 100))
-            bot.reply_to(message, f"✅ Paket <b>{plan['name']}</b> diperbarui: {plan['duration_days']} hari / {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
-        except Exception as exc:
-            bot.reply_to(message, f"❌ Gagal edit paket: {exc}")
+        edit_admin_plan(bot, message, message.text.partition(" ")[2].strip())
 
     @bot.message_handler(commands=["paketon", "paketoff"])
     def handle_plan_switch(message):
@@ -789,37 +846,7 @@ def register_handlers(bot) -> None:
 
     @bot.message_handler(commands=["qrisdebug"])
     def handle_qris_debug(message):
-        if not _is_admin_user(message.chat.id):
-            return
-        
-        raw = QRIS_STATIC_PAYLOAD or ""
-        clean = _clean_qris_payload(raw)
-        length = len(clean)
-        
-        if length == 0:
-            bot.reply_to(message, "⚠️ QRIS_STATIC_PAYLOAD kosong!")
-            return
-            
-        first_12 = clean[:12]
-        last_12 = clean[-12:]
-        starts_000201 = "Ya" if clean.startswith("000201") else "Tidak"
-        
-        try:
-            validate_static_qris(clean)
-            val_result = "VALID"
-        except Exception as e:
-            val_result = f"ERROR: {e}"
-            
-        reply = (
-            "🛠️ <b>QRIS DEBUG INFO</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━\n"
-            f"Panjang Payload (setelah dibersihkan): {length} (Target: 196)\n"
-            f"Awalan 000201: {starts_000201}\n"
-            f"12 Karakter Pertama: <code>{first_12}</code>\n"
-            f"12 Karakter Terakhir: <code>{last_12}</code>\n\n"
-            f"Validasi Format: <b>{val_result}</b>"
-        )
-        bot.reply_to(message, reply, parse_mode="HTML")
+        show_qris_diagnostics(bot, message)
 
     @bot.callback_query_handler(func=lambda call: call.data.startswith("plan_toggle:"))
     def callback_plan_toggle(call):

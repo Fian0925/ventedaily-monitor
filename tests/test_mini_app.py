@@ -16,6 +16,7 @@ from telebot import TeleBot, types
 import config
 import database
 import mini_app
+import payments
 
 
 def init_data(user_id=42, auth_date=None):
@@ -27,6 +28,16 @@ def init_data(user_id=42, auth_date=None):
     signing_key = hmac.digest(b"WebAppData", config.TELEGRAM_BOT_TOKEN.encode(), "sha256")
     fields["hash"] = hmac.new(signing_key, message.encode(), hashlib.sha256).hexdigest()
     return urlencode(fields)
+
+
+def telegram_message(text, chat_type="private"):
+    return types.Message.de_json({
+        "message_id": 1,
+        "date": int(time.time()),
+        "chat": {"id": 42, "type": chat_type},
+        "from": {"id": 42, "first_name": "Ayu", "is_bot": False},
+        "text": text,
+    })
 
 
 class MiniAppTests(unittest.TestCase):
@@ -299,15 +310,6 @@ class MiniAppTests(unittest.TestCase):
         mini_app.register_handlers(bot)
         mini_app.commands.register_handlers(bot)
 
-        def message(text, chat_type="private"):
-            return types.Message.de_json({
-                "message_id": 1,
-                "date": int(time.time()),
-                "chat": {"id": 42, "type": chat_type},
-                "from": {"id": 42, "first_name": "Ayu", "is_bot": False},
-                "text": text,
-            })
-
         shortcut = mini_app.commands.BTN_DASHBOARD
         order_shortcut = mini_app.commands.BTN_CEK_PESANAN
         with (
@@ -316,27 +318,102 @@ class MiniAppTests(unittest.TestCase):
             patch.object(database, "call_rpc", return_value=[]) as rpc,
             patch.object(bot, "reply_to") as reply,
         ):
-            bot.process_new_messages([message("/start")])
+            bot.process_new_messages([telegram_message("/start")])
             keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
             self.assertEqual(keyboard[0][0]["text"], shortcut)
             self.assertEqual(keyboard[0][1]["text"], order_shortcut)
 
-            bot.process_new_messages([message(shortcut)])
+            bot.process_new_messages([telegram_message(shortcut)])
             button = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]
             self.assertEqual(button, {"text": "Buka Dashboard", "web_app": {"url": "https://example.com/mini/"}})
             rpc.assert_called_once_with("get_mini_watchlist", {"p_chat_id": "42"})
 
-            bot.process_new_messages([message(shortcut, "group")])
+            bot.process_new_messages([telegram_message(shortcut, "group")])
             self.assertIn("chat pribadi", reply.call_args.args[1])
             rpc.assert_called_once()
 
             with patch.object(config, "MINI_APP_URL", "https://example.com/mini/?source=bot"):
-                bot.process_new_messages([message(order_shortcut)])
+                bot.process_new_messages([telegram_message(order_shortcut)])
             button = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]
             self.assertEqual(button, {
                 "text": "Buka Cek Pesanan",
                 "web_app": {"url": "https://example.com/mini/?source=bot&view=cek-pesanan"},
             })
+
+    def test_bot_buttons_open_submenus_apply_dates_and_return_to_main(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        mini_app.register_handlers(bot)
+        commands.register_handlers(bot)
+        account = {"role": "user", "valid_until": "2099-01-01T00:00:00+00:00", "plan_type": "pro"}
+
+        with (
+            patch.object(config, "MINI_APP_URL", "https://example.com/mini/"),
+            patch.object(database, "get_user_settings", return_value=account),
+            patch.object(database, "call_rpc", return_value=[]),
+            patch.object(commands, "_render_perubahan") as daily,
+            patch.object(commands, "_generate_report") as weekly,
+            patch.object(payments, "show_subscription") as plans,
+            patch.object(bot, "reply_to", side_effect=lambda message, *_args, **_kwargs: message) as reply,
+        ):
+            bot.process_new_messages([telegram_message(commands.BTN_RIWAYAT)])
+            keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
+            self.assertEqual(keyboard[1], [{"text": commands.BTN_PANTAUAN}, {"text": commands.BTN_MENU}])
+            bot.process_new_messages([telegram_message(commands.BTN_PANTAUAN)])
+            button = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]
+            self.assertEqual(button["web_app"]["url"], "https://example.com/mini/?view=pantauan")
+
+            bot.process_new_messages([telegram_message(commands.BTN_LAPORAN)])
+            keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
+            self.assertEqual(keyboard[0], [{"text": commands.BTN_HARIAN}, {"text": commands.BTN_MINGGUAN}])
+            bot.process_new_messages([telegram_message(commands.BTN_TANGGAL)])
+            bot.process_new_messages([telegram_message("01/12/2026")])
+            self.assertEqual(daily.call_args.kwargs["specific_date"], "2026-12-01")
+            bot.process_new_messages([telegram_message(commands.BTN_TANGGAL)])
+            bot.process_new_messages([telegram_message(commands.BTN_MENU)])
+            keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
+            self.assertEqual(keyboard[0][0]["text"], commands.BTN_DASHBOARD)
+            bot.process_new_messages([telegram_message(commands.BTN_MINGGUAN)])
+            weekly.assert_called_once()
+            daily.assert_called_once()
+
+            bot.process_new_messages([telegram_message(commands.BTN_LANGGANAN)])
+            keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
+            self.assertEqual(keyboard[0], [{"text": commands.BTN_PAKET}, {"text": commands.BTN_TAGIHAN}])
+            bot.process_new_messages([telegram_message(commands.BTN_PAKET)])
+            plans.assert_called_once()
+
+    def test_admin_buttons_only_show_and_run_for_authorized_private_users(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        account = {"role": "user", "valid_until": "2099-01-01T00:00:00+00:00"}
+        with (
+            patch.object(database, "get_user_settings", return_value=account),
+            patch.object(payments, "ADMIN_CHAT_ID", "99"),
+            patch.object(payments, "show_admin_payments") as payments_view,
+            patch.object(payments, "add_admin_plan") as add_plan,
+            patch.object(bot, "reply_to", side_effect=lambda message, *_args, **_kwargs: message) as reply,
+        ):
+            bot.process_new_messages([telegram_message("/menu")])
+            keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
+            self.assertNotIn({"text": commands.BTN_ADMIN}, [button for row in keyboard for button in row])
+            bot.process_new_messages([telegram_message(commands.BTN_ADMIN_PAYMENTS)])
+            payments_view.assert_not_called()
+            account["role"] = "admin"
+            bot.process_new_messages([telegram_message(commands.BTN_ADMIN)])
+            keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
+            self.assertIn({"text": commands.BTN_ADMIN_ACCOUNTS}, [button for row in keyboard for button in row])
+            self.assertNotIn({"text": commands.BTN_ADMIN_BILLING}, [button for row in keyboard for button in row])
+
+            with patch.object(payments, "ADMIN_CHAT_ID", "42"):
+                bot.process_new_messages([telegram_message(commands.BTN_ADMIN_PAYMENTS, "group")])
+                payments_view.assert_not_called()
+                bot.process_new_messages([telegram_message(commands.BTN_ADMIN_PAYMENTS)])
+                payments_view.assert_called_once()
+                bot.process_new_messages([telegram_message(commands.BTN_ADMIN_PLAN_ADD)])
+                bot.process_new_messages([telegram_message("pro30|Pro Bulanan|30|30000")])
+                self.assertEqual(add_plan.call_args.args[2], "pro30|Pro Bulanan|30|30000")
 
     def test_due_alerts_are_acknowledged_after_sending(self):
         pending = {"chat_id": "42", "event_id": 7, "product_name": "Produk Navy SIZE L"}

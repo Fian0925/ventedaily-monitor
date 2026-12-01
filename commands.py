@@ -30,25 +30,80 @@ BTN_LANGGANAN = "💎 Langganan"
 BTN_PAKET = "💎 Paket Langganan"
 BTN_TRIAL = "🎁 Coba Gratis 5 Hari"
 BTN_TAGIHAN = "📄 Cek Tagihan"
+BTN_MENU = "🏠 Menu Utama"
+BTN_RIWAYAT = "📦 Riwayat Stok"
+BTN_PANTAUAN = "🔔 Pantauan"
+BTN_HARIAN = "📅 Perubahan Harian"
+BTN_MINGGUAN = "📈 Laporan Mingguan"
+BTN_TANGGAL = "🗓 Pilih Tanggal"
+BTN_STATUS = "🟢 Status Bot"
+BTN_BANTUAN = "❔ Bantuan"
+BTN_ADMIN = "🛠 Menu Admin"
+BTN_ADMIN_ACCOUNTS = "👤 Kelola Akun"
+BTN_ADMIN_BILLING = "💳 Pembayaran & Paket"
+BTN_ADMIN_USERS = "👥 Daftar User"
+BTN_ADMIN_STATS = "📊 Statistik"
+BTN_ADMIN_PAYMENTS = "💳 Verifikasi Pembayaran"
+BTN_ADMIN_PLANS = "📦 Kelola Paket"
+BTN_ADMIN_CHECK = "🔎 Cek User"
+BTN_ADMIN_ADD = "➕ Aktifkan User"
+BTN_ADMIN_EXTEND = "⏳ Perpanjang User"
+BTN_ADMIN_SUSPEND = "⛔ Nonaktifkan User"
+BTN_ADMIN_BROADCAST = "📢 Siapkan Broadcast"
+BTN_ADMIN_PLAN_ADD = "➕ Tambah Paket"
+BTN_ADMIN_PLAN_EDIT = "✏️ Ubah Paket"
+BTN_ADMIN_QRIS = "🧾 Diagnostik QRIS"
 
+ADMIN_ACCOUNT_BUTTONS = {
+    BTN_ADMIN_ACCOUNTS, BTN_ADMIN_USERS, BTN_ADMIN_STATS, BTN_ADMIN_CHECK, BTN_ADMIN_ADD,
+    BTN_ADMIN_EXTEND, BTN_ADMIN_SUSPEND, BTN_ADMIN_BROADCAST,
+}
+ADMIN_PAYMENT_BUTTONS = {
+    BTN_ADMIN_BILLING, BTN_ADMIN_PAYMENTS, BTN_ADMIN_PLANS, BTN_ADMIN_PLAN_ADD, BTN_ADMIN_PLAN_EDIT, BTN_ADMIN_QRIS,
+}
 MENU_BUTTON_TEXTS = {
     BTN_CARI, BTN_DASHBOARD, BTN_CEK_PESANAN, BTN_BARU, BTN_RESTOCK, BTN_KATALOG, BTN_HITUNG,
-    BTN_LAPORAN, BTN_PROFIL, BTN_LANGGANAN, BTN_PAKET, BTN_TRIAL, BTN_TAGIHAN
-}
+    BTN_LAPORAN, BTN_PROFIL, BTN_LANGGANAN, BTN_PAKET, BTN_TRIAL, BTN_TAGIHAN,
+    BTN_MENU, BTN_RIWAYAT, BTN_PANTAUAN, BTN_HARIAN, BTN_MINGGUAN, BTN_TANGGAL, BTN_STATUS, BTN_BANTUAN,
+    BTN_ADMIN,
+} | ADMIN_ACCOUNT_BUTTONS | ADMIN_PAYMENT_BUTTONS
 
 
-def get_main_keyboard(is_active=True):
-    """Reply Keyboard permanen di bawah layar agar user awam tidak perlu hafal perintah."""
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+def reply_keyboard(*rows):
+    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    for row in rows:
+        keyboard.row(*(types.KeyboardButton(label) for label in row))
+    return keyboard
+
+
+def get_main_keyboard(is_active=True, *, is_admin=False, can_trial=True):
     if is_active:
-        kb.row(types.KeyboardButton(BTN_DASHBOARD), types.KeyboardButton(BTN_CEK_PESANAN))
-        kb.row(types.KeyboardButton(BTN_CARI), types.KeyboardButton(BTN_BARU), types.KeyboardButton(BTN_RESTOCK))
-        kb.row(types.KeyboardButton(BTN_KATALOG), types.KeyboardButton(BTN_HITUNG), types.KeyboardButton(BTN_LAPORAN))
-        kb.row(types.KeyboardButton(BTN_PROFIL), types.KeyboardButton(BTN_LANGGANAN))
+        rows = [
+            (BTN_DASHBOARD, BTN_CEK_PESANAN),
+            (BTN_CARI, BTN_RIWAYAT),
+            (BTN_KATALOG, BTN_HITUNG),
+            (BTN_LAPORAN, BTN_PROFIL),
+            (BTN_LANGGANAN, BTN_BANTUAN),
+        ]
     else:
-        kb.row(types.KeyboardButton(BTN_TRIAL), types.KeyboardButton(BTN_PAKET))
-        kb.row(types.KeyboardButton(BTN_TAGIHAN), types.KeyboardButton(BTN_PROFIL))
-    return kb
+        rows = [
+            (BTN_PAKET, BTN_TAGIHAN),
+            (BTN_PROFIL, BTN_STATUS),
+            (BTN_TRIAL, BTN_BANTUAN) if can_trial else (BTN_BANTUAN,),
+        ]
+    if is_admin:
+        rows.append((BTN_ADMIN,))
+    return reply_keyboard(*rows)
+
+
+def admin_menu_access(message, settings):
+    from payments import _is_admin_user
+
+    private = getattr(message.chat, "type", None) == "private"
+    return (
+        private and settings.get("role") == "admin",
+        private and _is_admin_user(message.chat.id),
+    )
 
 
 def _safe_cb(prefix, value):
@@ -751,15 +806,16 @@ def _render_perubahan(bot, chat_id, filter_type=None, days=1, show_all=False, sp
     """Render laporan /perubahan dengan urutan tanggal kronologis dan tombol filter cepat."""
     events = database.get_events(filter_type, days, specific_date)
 
+    period = specific_date or 1
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
-        types.InlineKeyboardButton("✅ Restock", callback_data="perub:restock:1"),
-        types.InlineKeyboardButton("❌ Habis", callback_data="perub:habis:1"),
-        types.InlineKeyboardButton("🆕 Baru", callback_data="perub:new:1"),
-        types.InlineKeyboardButton("💰 Harga", callback_data="perub:price_change:1"),
+        types.InlineKeyboardButton("✅ Restock", callback_data=f"perub:restock:{period}"),
+        types.InlineKeyboardButton("❌ Habis", callback_data=f"perub:habis:{period}"),
+        types.InlineKeyboardButton("🆕 Baru", callback_data=f"perub:new:{period}"),
+        types.InlineKeyboardButton("💰 Harga", callback_data=f"perub:price_change:{period}"),
     )
     kb.row(
-        types.InlineKeyboardButton("📋 Semua Hari Ini", callback_data="perub:all:1"),
+        types.InlineKeyboardButton("📋 Semua Perubahan" if specific_date else "📋 Semua Hari Ini", callback_data=f"perub:all:{period}"),
         types.InlineKeyboardButton("📊 Laporan 7 Hari", callback_data="perub:mingguan:7"),
     )
 
@@ -891,14 +947,14 @@ def register_handlers(bot):
     # =====================
     # /start dan /help
     # =====================
-    @bot.message_handler(commands=['start', 'help'])
+    @bot.message_handler(commands=['start', 'menu', 'help'])
     def send_welcome(message):
         chat_id = message.chat.id
-        cmd = message.text.split()[0].lower()
+        cmd = message.text.split()[0].split("@", 1)[0].lower()
 
         args = message.text.split()
         ref_id = None
-        if len(args) > 1 and args[1].startswith('ref_'):
+        if cmd == '/start' and len(args) > 1 and args[1].startswith('ref_'):
             ref_id = args[1].replace('ref_', '')
 
         settings = database.get_user_settings(chat_id)
@@ -909,6 +965,7 @@ def register_handlers(bot):
 
         is_active, valid_until = _is_user_active(settings)
 
+        has_admin_menu = any(admin_menu_access(message, settings))
         if is_active:
             sisa_info = (
                 "Unlimited (Admin)"
@@ -918,34 +975,13 @@ def register_handlers(bot):
             help_text = (
                 "🤖 <b>VENTEDAILY STOCK MONITOR</b>\n"
                 f"🟢 Status Akun: <b>Aktif ({sisa_info})</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "✨ <b>CARA PAKAI PALING CEPAT:</b>\n"
-                "Langsung ketik <b>nama produk</b> di chat tanpa garis miring!\n"
-                "Contoh: ketik <code>sasmita</code> atau <code>abimaya</code>\n\n"
-                "📦 <b>STOK & KATALOG:</b>\n"
-                "• /dashboard — Buka Mini App dari chat pribadi\n"
-                "• /cari <i>[nama]</i> — Cek stok per warna & ukuran\n"
-                "• /katalog <i>[nama]</i> — Buat teks katalog siap kirim ke WA pembeli\n"
-                "• /baru & /restock — Daftar produk baru & restock\n\n"
-                "🧮 <b>HARGA & PENGATURAN:</b>\n"
-                "• /hitung <i>[nama] [profit]</i> — Hitung harga jual semua marketplace\n"
-                "• /profil — Atur Marketplace, Profit default & Link Referral\n\n"
-                "📊 <b>LAPORAN & LANGGANAN:</b>\n"
-                "• /perubahan — Riwayat perubahan stok harian\n"
-                "• /laporan — Ringkasan mingguan & produk terlaris\n"
-                "• /langganan — Perpanjang masa aktif (QRIS)\n"
-                "• /status — Cek koneksi & update data terakhir\n"
+                "\nPilih tombol di bawah. Untuk cek stok cepat, ketik nama produk seperti <code>sasmita</code>.\n\n"
+                "• <b>Dashboard</b> dan <b>Cek Pesanan</b> membuka Mini App.\n"
+                "• <b>Riwayat Stok</b> memuat produk baru, restock, dan pantauan.\n"
+                "• <b>Laporan</b> memuat perubahan harian, laporan mingguan, dan pilihan tanggal.\n"
+                "• <b>Langganan</b> memuat pilihan paket dan cek tagihan."
             )
-            if settings.get('role') == 'admin':
-                help_text += (
-                    "\n🛠 <b>MENU ADMIN:</b>\n"
-                    "• /statistik — Ringkasan user & aktivitas stok\n"
-                    "• /broadcast <i>[pesan]</i> — Kirim pengumuman/promo\n"
-                    "• /payments — Verifikasi pembayaran QRIS\n"
-                    "• /paketadmin — Kelola harga & paket langganan\n"
-                    "• /users | /check <i>[id]</i> | /adduser | /extend | /suspend\n"
-                )
-            bot.reply_to(message, help_text, parse_mode="HTML", reply_markup=get_main_keyboard(True))
+            bot.reply_to(message, help_text, parse_mode="HTML", reply_markup=get_main_keyboard(True, is_admin=has_admin_menu))
         else:
             # Ambil harga paket termurah secara dinamis jika tersedia
             promo_line = "Mulai dari <b>Rp 800-an / hari</b> untuk menghemat waktumu!"
@@ -986,11 +1022,11 @@ def register_handlers(bot):
                 f"🆔 ID Telegram kamu: <code>{chat_id}</code>"
             )
             bot.reply_to(message, welcome_msg, parse_mode="HTML", reply_markup=kb)
-            if cmd == '/start':
+            if cmd in ('/start', '/menu'):
                 bot.send_message(
                     chat_id,
-                    "👇 Gunakan tombol menu di bawah layar untuk navigasi cepat:",
-                    reply_markup=get_main_keyboard(False)
+                    "Pilih tombol di bawah untuk mengelola akun atau langganan.",
+                    reply_markup=get_main_keyboard(False, is_admin=has_admin_menu, can_trial=can_trial)
                 )
 
     # =====================
@@ -1169,17 +1205,17 @@ def register_handlers(bot):
     # /perubahan [filter] [hari] [semua]
     # =====================
     @bot.message_handler(commands=['perubahan'])
-    def handle_perubahan(message):
+    def handle_perubahan(message, arguments=None):
         if not _check_subscription(bot, message):
             return
-        args = message.text.lower().split()
+        args = message.text.lower().split()[1:] if arguments is None else arguments.lower().split()
 
         filter_type = None
         days = 1
         show_all = False
         specific_date = None
 
-        for arg in args[1:]:
+        for arg in args:
             if arg in ['habis', 'restock', 'harga', 'baru', 'new']:
                 filter_type = {'harga': 'price_change', 'baru': 'new'}.get(arg, arg)
             elif arg.isdigit():
@@ -1293,16 +1329,16 @@ def register_handlers(bot):
     # ADMIN COMMANDS
     # =====================
     @bot.message_handler(commands=['adduser'])
-    def handle_adduser(message):
+    def handle_adduser(message, arguments=None):
         if not _check_admin(bot, message):
             return
-        args = message.text.split()
-        if len(args) < 3:
+        args = message.text.split()[1:] if arguments is None else arguments.split()
+        if len(args) < 2:
             bot.reply_to(message, "⚠️ Format: /adduser [chat_id] [hari]\nContoh: /adduser 12345 30")
             return
-        target_id = args[1]
+        target_id = args[0]
         try:
-            days = int(args[2])
+            days = int(args[1])
             valid_until = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
             if database.update_subscription(target_id, 'pro', valid_until, ""):
                 bot.reply_to(message, f"✅ User {target_id} berhasil diaktifkan selama {days} hari.")
@@ -1335,16 +1371,16 @@ def register_handlers(bot):
             bot.reply_to(message, f"❌ Error: {e}")
 
     @bot.message_handler(commands=['extend'])
-    def handle_extend(message):
+    def handle_extend(message, arguments=None):
         if not _check_admin(bot, message):
             return
-        args = message.text.split()
-        if len(args) < 3:
+        args = message.text.split()[1:] if arguments is None else arguments.split()
+        if len(args) < 2:
             bot.reply_to(message, "⚠️ Format: /extend [chat_id] [hari]")
             return
-        target_id = args[1]
+        target_id = args[0]
         try:
-            days = int(args[2])
+            days = int(args[1])
             settings = database.get_user_settings(target_id)
             _, current_valid = _is_user_active(settings)
             if current_valid < datetime.now(timezone.utc):
@@ -1369,14 +1405,14 @@ def register_handlers(bot):
             bot.reply_to(message, f"❌ Error: {e}")
 
     @bot.message_handler(commands=['suspend'])
-    def handle_suspend(message):
+    def handle_suspend(message, arguments=None):
         if not _check_admin(bot, message):
             return
-        args = message.text.split()
-        if len(args) < 2:
+        args = message.text.split()[1:] if arguments is None else arguments.split()
+        if not args:
             bot.reply_to(message, "⚠️ Format: /suspend [chat_id]")
             return
-        target_id = args[1]
+        target_id = args[0]
         # Gunakan plan_type 'suspended' agar tidak bisa mengklaim ulang /trial
         if database.update_subscription(target_id, 'suspended', '2000-01-01T00:00:00Z', ""):
             bot.reply_to(message, f"✅ User {target_id} berhasil di-suspend.")
@@ -1384,7 +1420,7 @@ def register_handlers(bot):
                 bot.send_message(
                     target_id,
                     "⚠️ Masa aktif akun kamu telah dinonaktifkan oleh Admin.",
-                    reply_markup=get_main_keyboard(False)
+                    reply_markup=get_main_keyboard(False, can_trial=False)
                 )
             except Exception:
                 pass
@@ -1392,14 +1428,14 @@ def register_handlers(bot):
             bot.reply_to(message, "❌ Gagal update database.")
 
     @bot.message_handler(commands=['check'])
-    def handle_check(message):
+    def handle_check(message, arguments=None):
         if not _check_admin(bot, message):
             return
-        args = message.text.split()
-        if len(args) < 2:
+        args = message.text.split()[1:] if arguments is None else arguments.split()
+        if not args:
             bot.reply_to(message, "⚠️ Format: /check [chat_id]")
             return
-        target_id = args[1]
+        target_id = args[0]
         settings = database.get_user_settings(target_id)
         is_active, valid_until = _is_user_active(settings)
         if is_active:
@@ -1492,12 +1528,13 @@ def register_handlers(bot):
     # /broadcast (Aktif / Expired Promo / Semua)
     # =====================
     @bot.message_handler(commands=['broadcast'])
-    def handle_broadcast(message):
+    def handle_broadcast(message, arguments=None):
         if not _check_admin(bot, message):
             return
 
         args = message.text.split(None, 1)
-        if len(args) < 2 or not args[1].strip():
+        pesan = " ".join(args[1:]).strip() if arguments is None else arguments.strip()
+        if not pesan:
             bot.reply_to(
                 message,
                 "📢 <b>BROADCAST PENGUMUMAN / PROMO</b>\n"
@@ -1512,7 +1549,6 @@ def register_handlers(bot):
             )
             return
 
-        pesan = args[1].strip()
         active_users = database.get_active_users()
         expired_users = database.get_expired_users()
         all_users = database.get_all_users()
@@ -1647,14 +1683,16 @@ def register_handlers(bot):
         ok, _ = _is_user_active(settings)
         if not ok:
             return
-        _, mode, days_s = call.data.split(':', 2)
-        days = int(days_s) if days_s.isdigit() else 1
+        _, mode, period = call.data.split(':', 2)
+        days = int(period) if period.isdigit() else 1
+        specific_date = period if re.fullmatch(r"\d{4}-\d{2}-\d{2}", period) else None
         if mode == 'mingguan':
             _generate_report(bot, call.message.chat.id)
-        elif mode == 'all':
-            _render_perubahan(bot, call.message.chat.id, filter_type=None, days=days)
         else:
-            _render_perubahan(bot, call.message.chat.id, filter_type=mode, days=days)
+            _render_perubahan(
+                bot, call.message.chat.id, filter_type=None if mode == 'all' else mode,
+                days=days, specific_date=specific_date,
+            )
 
     @bot.callback_query_handler(func=lambda call: call.data.startswith('bcast:'))
     def callback_broadcast_action(call):
@@ -1740,6 +1778,8 @@ def register_handlers(bot):
             # Jika user malah menekan tombol menu atau command lain, batalkan step dan jalankan tombolnya
             if txt in MENU_BUTTON_TEXTS:
                 handle_menu_buttons(message)
+            elif txt.split()[0].split("@", 1)[0].lower() in ("/menu", "/start", "/help"):
+                send_welcome(message)
             else:
                 bot.reply_to(message, "ℹ️ Input sebelumnya dibatalkan. Silakan ulangi perintah yang kamu inginkan.")
             return True
@@ -1779,6 +1819,72 @@ def register_handlers(bot):
             return
         _run_hitung(bot, message.chat.id, message.text.strip(), reply_to=message)
 
+    def prompt_menu_input(message, instructions, handler, pattern=None):
+        def process_input(reply):
+            if _intercept_menu_or_cancel(reply):
+                return
+            arguments = reply.text.strip()
+            if pattern and not re.fullmatch(pattern, arguments):
+                sent = bot.reply_to(reply, instructions)
+                bot.register_next_step_handler(sent, process_input)
+                return
+            handler(reply, arguments)
+
+        sent = bot.reply_to(message, f"{instructions}\n\nKetik batal atau pilih tombol menu untuk membatalkan.")
+        bot.register_next_step_handler(sent, process_input)
+
+    def handle_admin_menu(message, button):
+        import payments
+
+        accounts, billing = admin_menu_access(message, database.get_user_settings(message.chat.id))
+        if button == BTN_ADMIN and (accounts or billing):
+            rows = [(BTN_ADMIN_STATS, BTN_ADMIN_USERS), (BTN_ADMIN_ACCOUNTS, BTN_ADMIN_BROADCAST)] if accounts else []
+            if billing:
+                rows.append((BTN_ADMIN_BILLING,))
+            rows.append((BTN_MENU,))
+            bot.reply_to(message, "Pilih alat admin.", reply_markup=reply_keyboard(*rows))
+        elif accounts and button in ADMIN_ACCOUNT_BUTTONS:
+            if button == BTN_ADMIN_ACCOUNTS:
+                keyboard = reply_keyboard(
+                    (BTN_ADMIN_CHECK, BTN_ADMIN_ADD), (BTN_ADMIN_EXTEND, BTN_ADMIN_SUSPEND), (BTN_ADMIN, BTN_MENU),
+                )
+                bot.reply_to(message, "Pilih tindakan untuk akun pengguna.", reply_markup=keyboard)
+            elif button == BTN_ADMIN_STATS:
+                handle_statistik(message)
+            elif button == BTN_ADMIN_USERS:
+                handle_users(message)
+            else:
+                prompts = {
+                    BTN_ADMIN_CHECK: ("Ketik ID Telegram pengguna yang ingin dicek.", handle_check, r"[1-9]\d*"),
+                    BTN_ADMIN_ADD: ("Ketik ID Telegram dan jumlah hari. Contoh 12345 30.", handle_adduser, r"[1-9]\d*\s+[1-9]\d*"),
+                    BTN_ADMIN_EXTEND: ("Ketik ID Telegram dan jumlah hari tambahan. Contoh 12345 30.", handle_extend, r"[1-9]\d*\s+[1-9]\d*"),
+                    BTN_ADMIN_SUSPEND: ("Ketik ID Telegram pengguna yang ingin dinonaktifkan.", handle_suspend, r"[1-9]\d*"),
+                    BTN_ADMIN_BROADCAST: ("Ketik isi pengumuman. Setelah itu pilih penerima atau batalkan.", handle_broadcast, None),
+                }
+                prompt_menu_input(message, *prompts[button])
+        elif billing and button in ADMIN_PAYMENT_BUTTONS:
+            if button == BTN_ADMIN_BILLING:
+                keyboard = reply_keyboard(
+                    (BTN_ADMIN_PAYMENTS, BTN_ADMIN_PLANS),
+                    (BTN_ADMIN_PLAN_ADD, BTN_ADMIN_PLAN_EDIT),
+                    (BTN_ADMIN_QRIS,), (BTN_ADMIN, BTN_MENU),
+                )
+                bot.reply_to(message, "Pilih alat pembayaran atau pengaturan paket.", reply_markup=keyboard)
+            elif button == BTN_ADMIN_PAYMENTS:
+                payments.show_admin_payments(bot, message)
+            elif button == BTN_ADMIN_PLANS:
+                payments.show_admin_plans(bot, message)
+            elif button == BTN_ADMIN_QRIS:
+                payments.show_qris_diagnostics(bot, message)
+            else:
+                save_plan = payments.add_admin_plan if button == BTN_ADMIN_PLAN_ADD else payments.edit_admin_plan
+                prompt_menu_input(
+                    message, "Ketik kode|Nama Paket|hari|harga. Contoh pro30|Pro Bulanan|30|30000.",
+                    lambda reply, args: save_plan(bot, reply, args),
+                )
+        else:
+            bot.reply_to(message, "Akses menu ini tersedia untuk admin yang berwenang di chat pribadi.")
+
     # =====================
     # REPLY KEYBOARD BUTTON HANDLER
     # =====================
@@ -1787,13 +1893,49 @@ def register_handlers(bot):
         txt = message.text
         chat_id = message.chat.id
 
+        if txt == BTN_MENU:
+            settings = database.get_user_settings(chat_id)
+            active, _ = _is_user_active(settings)
+            keyboard = get_main_keyboard(
+                active, is_admin=any(admin_menu_access(message, settings)), can_trial=_can_use_trial(settings),
+            )
+            bot.reply_to(message, "Menu utama Ventedaily.", reply_markup=keyboard)
+            return
+
+        if txt == BTN_BANTUAN:
+            keyboard = reply_keyboard((BTN_STATUS,), (BTN_MENU,))
+            bot.reply_to(
+                message, "Ketuk Menu Utama untuk membuka semua alat Ventedaily.\n"
+                "Untuk cek stok cepat, ketik nama produk seperti sasmita.\n"
+                "Pilih Status Bot untuk melihat waktu pembaruan stok terakhir.",
+                reply_markup=keyboard,
+            )
+            return
+
+        if txt == BTN_STATUS:
+            handle_status(message)
+            return
+
+        if txt == BTN_ADMIN or txt in ADMIN_ACCOUNT_BUTTONS or txt in ADMIN_PAYMENT_BUTTONS:
+            handle_admin_menu(message, txt)
+            return
+
         if txt == BTN_TRIAL:
             _activate_trial_for_user(bot, chat_id, reply_to=message)
             return
 
-        if txt in (BTN_LANGGANAN, BTN_PAKET):
+        if txt == BTN_LANGGANAN:
+            settings = database.get_user_settings(chat_id)
+            rows = [(BTN_PAKET, BTN_TAGIHAN), (BTN_PROFIL,)]
+            if _can_use_trial(settings):
+                rows.append((BTN_TRIAL,))
+            rows.append((BTN_MENU,))
+            bot.reply_to(message, "Pilih menu langganan atau cek tagihan.", reply_markup=reply_keyboard(*rows))
+            return
+
+        if txt == BTN_PAKET:
             import payments as _pay
-            _pay._send_plans_menu(bot, chat_id, reply_to=message)
+            _pay.show_subscription(bot, message)
             return
 
         if txt == BTN_TAGIHAN:
@@ -1805,9 +1947,10 @@ def register_handlers(bot):
             handle_profil(message)
             return
 
-        if txt in (BTN_DASHBOARD, BTN_CEK_PESANAN):
+        if txt in (BTN_DASHBOARD, BTN_CEK_PESANAN, BTN_PANTAUAN):
             from mini_app import open_dashboard
-            open_dashboard(bot, message, check_order=txt == BTN_CEK_PESANAN)
+            view = {BTN_CEK_PESANAN: "cek-pesanan", BTN_PANTAUAN: "pantauan"}.get(txt)
+            open_dashboard(bot, message, view=view)
             return
 
         # Tombol fitur utama membutuhkan langganan aktif
@@ -1826,6 +1969,9 @@ def register_handlers(bot):
             _render_events_list(bot, chat_id, 'new', 1, "🆕", "PRODUK BARU", "produk baru", reply_to=message)
         elif txt == BTN_RESTOCK:
             _render_events_list(bot, chat_id, 'restock', 1, "🔄", "PRODUK RESTOCK", "produk restock", reply_to=message)
+        elif txt == BTN_RIWAYAT:
+            keyboard = reply_keyboard((BTN_BARU, BTN_RESTOCK), (BTN_PANTAUAN, BTN_MENU))
+            bot.reply_to(message, "Pilih produk baru, restock, atau pantauan.", reply_markup=keyboard)
         elif txt == BTN_KATALOG:
             msg = bot.reply_to(
                 message,
@@ -1845,7 +1991,18 @@ def register_handlers(bot):
             )
             bot.register_next_step_handler(msg, process_hitung_step)
         elif txt == BTN_LAPORAN:
+            keyboard = reply_keyboard((BTN_HARIAN, BTN_MINGGUAN), (BTN_TANGGAL, BTN_MENU))
+            bot.reply_to(message, "Pilih jenis laporan stok.", reply_markup=keyboard)
+        elif txt == BTN_HARIAN:
             _render_perubahan(bot, chat_id, filter_type=None, days=1, reply_to=message)
+        elif txt == BTN_MINGGUAN:
+            _generate_report(bot, chat_id, reply_to=message)
+        elif txt == BTN_TANGGAL:
+            example = datetime.now(WIB).strftime("%d-%m-%Y")
+            prompt_menu_input(
+                message, f"Ketik tanggal laporan, misalnya {example}.", handle_perubahan,
+                r"\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}-\d{2}-\d{2}",
+            )
 
     # =====================
     # HANDLER FOTO BUKTI PEMBAYARAN (Bantu user yang kirim screenshot transfer)
