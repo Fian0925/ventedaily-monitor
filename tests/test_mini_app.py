@@ -40,6 +40,13 @@ def telegram_message(text, chat_type="private"):
     })
 
 
+def telegram_callback(data, *, user_id=42):
+    return SimpleNamespace(
+        id="fixture", data=data, from_user=SimpleNamespace(id=user_id),
+        message=telegram_message("Menu"),
+    )
+
+
 class MiniAppTests(unittest.TestCase):
     def setUp(self):
         app = Flask(mini_app.__name__)
@@ -394,6 +401,8 @@ class MiniAppTests(unittest.TestCase):
             patch.object(payments, "show_admin_payments") as payments_view,
             patch.object(payments, "add_admin_plan") as add_plan,
             patch.object(bot, "reply_to", side_effect=lambda message, *_args, **_kwargs: message) as reply,
+            patch.object(bot, "answer_callback_query"),
+            patch.object(bot, "edit_message_reply_markup"),
         ):
             bot.process_new_messages([telegram_message("/menu")])
             keyboard = json.loads(reply.call_args.kwargs["reply_markup"].to_json())["keyboard"]
@@ -412,8 +421,113 @@ class MiniAppTests(unittest.TestCase):
                 bot.process_new_messages([telegram_message(commands.BTN_ADMIN_PAYMENTS)])
                 payments_view.assert_called_once()
                 bot.process_new_messages([telegram_message(commands.BTN_ADMIN_PLAN_ADD)])
-                bot.process_new_messages([telegram_message("pro30|Pro Bulanan|30|30000")])
+                for value in ("Pro Bulanan", "30", "Rp 30.000", "pro30"):
+                    bot.process_new_messages([telegram_message(value)])
+                add_plan.assert_not_called()
+                self.assertIn("30 hari · Rp 30.000", reply.call_args.args[1])
+                confirm = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"]
+                bot.process_new_callback_query([telegram_callback(confirm, user_id=99)])
+                add_plan.assert_not_called()
+                bot.process_new_callback_query([telegram_callback(confirm)])
                 self.assertEqual(add_plan.call_args.args[2], "pro30|Pro Bulanan|30|30000")
+                bot.process_new_callback_query([telegram_callback(confirm)])
+                add_plan.assert_called_once()
+
+    def test_user_list_opens_guided_actions_and_cancels_old_confirmations(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        customer = {"chat_id": "500", "role": "user", "valid_until": "2099-01-01T00:00:00Z", "plan_type": "pro"}
+
+        with (
+            patch.object(database, "get_all_users", return_value=[customer]),
+            patch.object(database, "get_user_settings", side_effect=lambda user_id: {"role": "admin"} if str(user_id) == "42" else customer),
+            patch.object(database, "update_subscription", return_value=True) as update,
+            patch.object(bot, "reply_to", side_effect=lambda message, *_args, **_kwargs: message) as reply,
+            patch.object(bot, "answer_callback_query"),
+            patch.object(bot, "edit_message_reply_markup"),
+            patch.object(bot, "send_message"),
+        ):
+            bot.process_new_messages([telegram_message(commands.BTN_ADMIN_USERS)])
+            user = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"]
+            bot.process_new_callback_query([telegram_callback(user)])
+            buttons = [button["callback_data"] for row in reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"] for button in row]
+            self.assertIn("adm:extend:500", buttons)
+            bot.process_new_callback_query([telegram_callback("adm:extend:500")])
+            bot.process_new_messages([telegram_message("30")])
+            confirm = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"]
+            self.assertIn("500 selama 30 hari", reply.call_args.args[1])
+            update.assert_not_called()
+            bot.process_new_messages([telegram_message("/menu")])
+            bot.process_new_callback_query([telegram_callback(confirm)])
+            update.assert_not_called()
+
+            bot.process_new_callback_query([telegram_callback("adm:suspend:500")])
+            confirm, cancel = [button["callback_data"] for button in reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0]]
+            bot.process_new_callback_query([telegram_callback(cancel)])
+            bot.process_new_callback_query([telegram_callback(confirm)])
+            update.assert_not_called()
+            bot.process_new_callback_query([telegram_callback("adm:suspend:500")])
+            confirm = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"]
+            bot.process_new_callback_query([telegram_callback(confirm)])
+            update.assert_called_once_with("500", "suspended", "2000-01-01T00:00:00Z", "")
+
+    def test_payment_queue_opens_details_before_approval_actions(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        with patch.object(bot, "set_my_commands"):
+            payments.register_handlers(bot)
+        invoice = {
+            "invoice": "VD01-TEST", "chat_id": "500", "username": "reseller", "plan_name": "Pro",
+            "status": "waiting_verification", "amount": 30123, "duration_days": 30,
+        }
+        with (
+            patch.object(payments, "ADMIN_CHAT_ID", "42"),
+            patch.object(payments, "waiting_payments", return_value=[invoice]),
+            patch.object(payments, "get_payment", return_value=invoice) as get,
+            patch.object(payments, "approve_payment") as approve,
+            patch.object(bot, "reply_to") as reply,
+            patch.object(bot, "answer_callback_query"),
+            patch.object(bot, "edit_message_text") as edit,
+        ):
+            bot.process_new_messages([telegram_message("/payments")])
+            queue = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"]
+            review = queue[0][0]["callback_data"]
+            self.assertEqual(review, "pay_review:VD01-TEST")
+            bot.process_new_callback_query([telegram_callback(review, user_id=99)])
+            get.assert_not_called()
+            bot.process_new_callback_query([telegram_callback(review)])
+            self.assertIn("Rp30.123", edit.call_args.args[0].replace("Rp ", "Rp"))
+            controls = [button["callback_data"] for row in edit.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"] for button in row]
+            self.assertEqual(controls, ["pay_approve:VD01-TEST", "pay_reject:VD01-TEST", "pay_queue"])
+            approve.assert_not_called()
+
+    def test_an_old_broadcast_preview_cannot_send_the_current_draft(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        recipients = [{"chat_id": "500"}]
+        with (
+            patch.object(database, "get_user_settings", return_value={"role": "admin"}),
+            patch.object(database, "get_active_users", return_value=recipients),
+            patch.object(database, "get_expired_users", return_value=[]),
+            patch.object(database, "get_all_users", return_value=recipients),
+            patch.object(bot, "answer_callback_query"),
+            patch.object(bot, "edit_message_reply_markup"),
+            patch.object(bot, "send_message") as send,
+            patch.object(bot, "reply_to", side_effect=lambda message, *_args, **_kwargs: message) as reply,
+        ):
+            drafts = []
+            for text in ("Versi sebelumnya", "Promo modal < Rp 100.000"):
+                bot.process_new_messages([telegram_message(commands.BTN_ADMIN_BROADCAST)])
+                bot.process_new_messages([telegram_message(text)])
+                drafts.append(reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"])
+            bot.process_new_callback_query([telegram_callback(drafts[0])])
+            send.assert_not_called()
+            bot.process_new_callback_query([telegram_callback(drafts[1])])
+            bot.process_new_callback_query([telegram_callback(drafts[1])])
+            broadcasts = [call for call in send.call_args_list if call.args[0] == "500"]
+            self.assertEqual(len(broadcasts), 1)
+            self.assertIn("Promo modal &lt; Rp 100.000", broadcasts[0].args[1])
 
     def test_due_alerts_are_acknowledged_after_sending(self):
         pending = {"chat_id": "42", "event_id": 7, "product_name": "Produk Navy SIZE L"}

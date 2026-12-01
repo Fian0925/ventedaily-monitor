@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
+from html import escape
 from typing import Dict, List, Optional, Tuple
 
 import qrcode
@@ -473,7 +474,7 @@ def _send_plans_menu(bot, chat_id: int, reply_to=None) -> None:
         ]
         for plan in plans:
             lines.append(
-                f"• <b>{plan['name']}</b> — {int(plan['duration_days'])} hari — <b>{_format_rupiah(int(plan['price']))}</b>"
+                f"• <b>{escape(plan['name'])}</b> — {int(plan['duration_days'])} hari — <b>{_format_rupiah(int(plan['price']))}</b>"
             )
         lines += [
             "",
@@ -515,7 +516,7 @@ def _show_qris(bot, chat_id: int, payment: dict) -> None:
         "💳 <b>PEMBAYARAN LANGGANAN</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         f"📄 Invoice: <code>{invoice}</code>\n"
-        f"📦 Paket: <b>{payment.get('plan_name') or payment.get('plan_code') or 'Pro'}</b>\n"
+        f"📦 Paket: <b>{escape(payment.get('plan_name') or payment.get('plan_code') or 'Pro')}</b>\n"
         f"⏳ Durasi: {payment['duration_days']} hari\n"
         f"💰 Total: <b>{_format_rupiah(int(payment['amount']))}</b>\n\n"
         "Scan QR menggunakan DANA, GoPay, atau aplikasi bank yang mendukung QRIS. Nominal sudah terisi otomatis.\n\n"
@@ -524,26 +525,33 @@ def _show_qris(bot, chat_id: int, payment: dict) -> None:
     bot.send_photo(chat_id, image, caption=caption, parse_mode="HTML", reply_markup=markup)
 
 
-def _notify_admin(bot, payment: dict) -> None:
+def _payment_review(payment, *, from_queue=False):
     username = payment.get("username") or "-"
     if username != "-" and not username.startswith("@"):
         username = "@" + username
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.row(
-        types.InlineKeyboardButton("✅ UANG MASUK", callback_data=f"pay_approve:{payment['invoice']}"),
-        types.InlineKeyboardButton("❌ TOLAK", callback_data=f"pay_reject:{payment['invoice']}"),
+        types.InlineKeyboardButton("✅ Dana masuk", callback_data=f"pay_approve:{payment['invoice']}"),
+        types.InlineKeyboardButton("❌ Tolak", callback_data=f"pay_reject:{payment['invoice']}"),
     )
+    if from_queue:
+        markup.row(types.InlineKeyboardButton("‹ Daftar pembayaran", callback_data="pay_queue"))
     text = (
         "🔔 <b>PEMBAYARAN MENUNGGU VERIFIKASI</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         f"📄 Invoice: <code>{payment['invoice']}</code>\n"
-        f"👤 User: {username}\n"
+        f"👤 Pengguna: {escape(username)}\n"
         f"🆔 Telegram ID: <code>{payment['chat_id']}</code>\n"
-        f"📦 Paket: <b>{payment.get('plan_name') or payment.get('plan_code') or '-'}</b>\n"
+        f"📦 Paket: <b>{escape(payment.get('plan_name') or payment.get('plan_code') or '-')}</b>\n"
         f"⏳ Durasi: {payment['duration_days']} hari\n"
         f"💰 Nominal: <b>{_format_rupiah(int(payment['amount']))}</b>\n\n"
-        "Cek mutasi/notifikasi QRIS merchant. Tekan UANG MASUK hanya jika dana benar-benar diterima."
+        "Cocokkan nominal dengan mutasi atau notifikasi QRIS merchant sebelum memilih Dana masuk."
     )
+    return text, markup
+
+
+def _notify_admin(bot, payment: dict) -> None:
+    text, markup = _payment_review(payment)
     bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML", reply_markup=markup)
 
 
@@ -632,7 +640,7 @@ def _admin_plan_text(plans: List[dict]) -> str:
     for p in plans:
         state = "🟢" if p.get("is_active") else "⚫"
         lines.append(
-            f"{state} <code>{p['code']}</code> — <b>{p['name']}</b>\n"
+            f"{state} <code>{p['code']}</code> — <b>{escape(p['name'])}</b>\n"
             f"   {p['duration_days']} hari | {_format_rupiah(int(p['price']))} | type={p.get('plan_type','pro')}"
         )
     lines += [
@@ -675,7 +683,7 @@ def send_invoice_info(bot, chat_id: int, reply_to=None) -> None:
     markup.add(types.InlineKeyboardButton("🔄 Cek Status", callback_data=f"pay_status:{payment['invoice']}"))
     text = (
         f"📄 <code>{payment['invoice']}</code>\n"
-        f"Paket: <b>{payment.get('plan_name') or payment.get('plan_code') or '-'}</b>\n"
+        f"Paket: <b>{escape(payment.get('plan_name') or payment.get('plan_code') or '-')}</b>\n"
         f"Total: <b>{_format_rupiah(int(payment['amount']))}</b>\n"
         f"Status: {_status_label(payment['status'])}"
     )
@@ -685,7 +693,7 @@ def send_invoice_info(bot, chat_id: int, reply_to=None) -> None:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 
-def show_admin_payments(bot, message):
+def show_admin_payments(bot, message, *, edit=False):
     if not _is_admin_user(message.chat.id):
         return
     try:
@@ -693,29 +701,45 @@ def show_admin_payments(bot, message):
     except Exception as exc:
         bot.reply_to(message, f"⚠️ Gagal membaca pembayaran: {exc}")
         return
-    if not rows:
-        bot.reply_to(message, "✅ Tidak ada pembayaran yang menunggu verifikasi.")
-        return
-    lines = ["🕒 <b>MENUNGGU VERIFIKASI</b>"]
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    for p in rows:
-        invoice = p["invoice"]
-        lines.append(
-            f"• <code>{invoice}</code> | {p.get('plan_name') or p.get('plan_code') or '-'} | {_format_rupiah(int(p['amount']))} | ID <code>{p['chat_id']}</code>"
-        )
-        markup.row(
-            types.InlineKeyboardButton(f"✅ {invoice}", callback_data=f"pay_approve:{invoice}"),
-            types.InlineKeyboardButton(f"❌ {invoice}", callback_data=f"pay_reject:{invoice}"),
-        )
-    bot.reply_to(message, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
+    text = "✅ Tidak ada pembayaran yang menunggu verifikasi."
+    markup = None
+    if rows:
+        text = f"💳 <b>Menunggu verifikasi</b>\nPilih tagihan untuk mengecek nominal dan data pembeli.\n\n{len(rows)} tagihan ditampilkan."
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        for payment in rows:
+            invoice = payment["invoice"]
+            username = payment.get("username") or str(payment["chat_id"])
+            label = f"{_format_rupiah(int(payment['amount']))} · {username[:22]} · {invoice}"
+            markup.add(types.InlineKeyboardButton(label, callback_data=f"pay_review:{invoice}"))
+    if edit:
+        bot.edit_message_text(text, message.chat.id, message.message_id, parse_mode="HTML", reply_markup=markup)
+    else:
+        bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
 
 
-def show_admin_plans(bot, message):
+def show_admin_plans(bot, message, *, guided=False):
     if not _is_admin_user(message.chat.id):
         return
     try:
         plans = get_all_plans()
         markup = types.InlineKeyboardMarkup(row_width=2)
+        if guided:
+            markup.row(types.InlineKeyboardButton("➕ Tambah paket", callback_data="adm:newplan:0"))
+            lines = ["📦 <b>Kelola Paket</b>", "Pilih nama paket untuk mengubahnya."]
+            for plan in plans:
+                code = plan["code"]
+                name = plan["name"]
+                active = plan.get("is_active")
+                status, action, mode = ("Aktif", "Nonaktifkan", "planoff") if active else ("Nonaktif", "Aktifkan", "planon")
+                lines.append(
+                    f"\n<b>{escape(name)}</b> · {status}\n{plan['duration_days']} hari · {_format_rupiah(int(plan['price']))}"
+                )
+                markup.row(
+                    types.InlineKeyboardButton(f"✏️ {name[:30]}", callback_data=f"adm:plan:{code}"),
+                    types.InlineKeyboardButton(action, callback_data=f"adm:{mode}:{code}"),
+                )
+            bot.reply_to(message, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
+            return
         for p in plans:
             target = 0 if p.get("is_active") else 1
             label = "⛔ Nonaktifkan" if p.get("is_active") else "✅ Aktifkan"
@@ -723,6 +747,20 @@ def show_admin_plans(bot, message):
         bot.reply_to(message, _admin_plan_text(plans), parse_mode="HTML", reply_markup=markup)
     except Exception as exc:
         bot.reply_to(message, f"⚠️ Gagal membaca paket: {exc}")
+
+
+def change_admin_plan_status(bot, message, code, active):
+    if not _is_admin_user(message.chat.id):
+        return
+    try:
+        plan = set_plan_active(code, active)
+        if not plan:
+            bot.reply_to(message, "Paket tidak ditemukan.")
+            return
+        status = "aktif" if active else "nonaktif"
+        bot.reply_to(message, f"Paket {plan['name']} sekarang {status}.")
+    except Exception as exc:
+        bot.reply_to(message, f"Gagal mengubah status paket. {exc}")
 
 
 def add_admin_plan(bot, message, raw):
@@ -734,7 +772,7 @@ def add_admin_plan(bot, message, raw):
         return
     try:
         plan = add_plan(parts[0], parts[1], int(parts[2]), int(parts[3]))
-        bot.reply_to(message, f"✅ Paket <b>{plan['name']}</b> ditambahkan: {plan['duration_days']} hari / {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
+        bot.reply_to(message, f"✅ Paket <b>{escape(plan['name'])}</b> ditambahkan. {plan['duration_days']} hari · {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
     except Exception as exc:
         bot.reply_to(message, f"❌ Gagal tambah paket: {exc}")
 
@@ -752,12 +790,12 @@ def edit_admin_plan(bot, message, raw):
             bot.reply_to(message, "❌ Kode paket tidak ditemukan.")
             return
         plan = replace_plan(parts[0], parts[1], int(parts[2]), int(parts[3]), old.get("plan_type") or "pro", int(old.get("sort_order") or 100))
-        bot.reply_to(message, f"✅ Paket <b>{plan['name']}</b> diperbarui: {plan['duration_days']} hari / {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
+        bot.reply_to(message, f"✅ Paket <b>{escape(plan['name'])}</b> diperbarui. {plan['duration_days']} hari · {_format_rupiah(int(plan['price']))}", parse_mode="HTML")
     except Exception as exc:
         bot.reply_to(message, f"❌ Gagal edit paket: {exc}")
 
 
-def show_qris_diagnostics(bot, message):
+def show_qris_diagnostics(bot, message, *, guided=False):
     if not _is_admin_user(message.chat.id):
         return
 
@@ -766,7 +804,7 @@ def show_qris_diagnostics(bot, message):
     length = len(clean)
 
     if length == 0:
-        bot.reply_to(message, "⚠️ QRIS_STATIC_PAYLOAD kosong!")
+        bot.reply_to(message, "QRIS belum diatur di server." if guided else "⚠️ QRIS_STATIC_PAYLOAD kosong!")
         return
 
     first_12 = clean[:12]
@@ -778,6 +816,14 @@ def show_qris_diagnostics(bot, message):
         val_result = "VALID"
     except Exception as e:
         val_result = f"ERROR: {e}"
+
+    if guided:
+        status = "✅ Format QRIS valid." if val_result == "VALID" else "⚠️ Format QRIS perlu diperiksa."
+        markup = types.InlineKeyboardMarkup().add(
+            types.InlineKeyboardButton("Lihat detail teknis", callback_data="pay_qris_details"),
+        )
+        bot.reply_to(message, status, reply_markup=markup)
+        return
 
     reply = (
         "🛠️ <b>QRIS DEBUG INFO</b>\n"
@@ -848,6 +894,36 @@ def register_handlers(bot) -> None:
     def handle_qris_debug(message):
         show_qris_diagnostics(bot, message)
 
+    @bot.callback_query_handler(func=lambda call: call.data and (
+        call.data in {"pay_queue", "pay_qris_details"} or call.data.startswith("pay_review:")
+    ))
+    def callback_payment_review(call):
+        message = call.message
+        if (not message or message.chat.type != "private" or message.chat.id != call.from_user.id
+                or not _is_admin_user(call.from_user.id)):
+            bot.answer_callback_query(call.id, "Akses admin ditolak.", show_alert=True)
+            return
+        try:
+            if call.data == "pay_qris_details":
+                bot.answer_callback_query(call.id)
+                show_qris_diagnostics(bot, message)
+                return
+            if call.data == "pay_queue":
+                bot.answer_callback_query(call.id)
+                show_admin_payments(bot, message, edit=True)
+                return
+            invoice = call.data.split(":", 1)[1]
+            payment = get_payment(invoice)
+            if not payment or payment["status"] != "waiting_verification":
+                bot.answer_callback_query(call.id, "Tagihan ini sudah tidak menunggu verifikasi.", show_alert=True)
+                return
+            text, markup = _payment_review(payment, from_queue=True)
+            bot.answer_callback_query(call.id)
+            bot.edit_message_text(text, message.chat.id, message.message_id, parse_mode="HTML", reply_markup=markup)
+        except Exception as exc:
+            print(f"Admin payment review failed: {exc}")
+            bot.send_message(message.chat.id, "Daftar pembayaran belum bisa dibuka. Coba lagi.")
+
     @bot.callback_query_handler(func=lambda call: call.data.startswith("plan_toggle:"))
     def callback_plan_toggle(call):
         if not _is_admin_user(call.from_user.id):
@@ -904,7 +980,7 @@ def register_handlers(bot) -> None:
             return
         bot.send_message(
             call.from_user.id,
-            f"📄 <code>{payment['invoice']}</code>\nPaket: <b>{payment.get('plan_name') or '-'}</b>\nStatus: {_status_label(payment['status'])}",
+            f"📄 <code>{payment['invoice']}</code>\nPaket: <b>{escape(payment.get('plan_name') or '-')}</b>\nStatus: {_status_label(payment['status'])}",
             parse_mode="HTML",
         )
 
@@ -1004,11 +1080,14 @@ def register_handlers(bot) -> None:
                     "✅ <b>PEMBAYARAN DISETUJUI</b>\n"
                     f"Invoice: <code>{invoice}</code>\n"
                     f"User ID: <code>{approved['chat_id']}</code>\n"
-                    f"Paket: <b>{approved.get('plan_name') or '-'}</b>\n"
+                    f"Paket: <b>{escape(approved.get('plan_name') or '-')}</b>\n"
                     f"Aktif sampai: <b>{until_wib}</b>",
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
                     parse_mode="HTML",
+                    reply_markup=types.InlineKeyboardMarkup().add(
+                        types.InlineKeyboardButton("‹ Daftar pembayaran", callback_data="pay_queue"),
+                    ),
                 )
             except Exception:
                 pass
@@ -1021,7 +1100,7 @@ def register_handlers(bot) -> None:
             bot.send_message(
                 approved["chat_id"],
                 "🎉 <b>PEMBAYARAN BERHASIL!</b>\n\n"
-                f"📦 Paket: <b>{approved.get('plan_name') or approved.get('plan_code') or 'Pro'}</b>\n"
+                f"📦 Paket: <b>{escape(approved.get('plan_name') or approved.get('plan_code') or 'Pro')}</b>\n"
                 f"⏳ Tambahan: <b>{approved['duration_days']} hari</b>\n"
                 f"📅 Aktif sampai: <b>{until_wib}</b>\n\n"
                 "Akses penuh sudah aktif! Kamu bisa langsung ketik <b>nama produk</b> di bawah untuk mencari stok.",
@@ -1052,6 +1131,9 @@ def register_handlers(bot) -> None:
                     chat_id=call.message.chat.id,
                     message_id=call.message.message_id,
                     parse_mode="HTML",
+                    reply_markup=types.InlineKeyboardMarkup().add(
+                        types.InlineKeyboardButton("‹ Daftar pembayaran", callback_data="pay_queue"),
+                    ),
                 )
             except Exception:
                 pass
