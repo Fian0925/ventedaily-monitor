@@ -725,7 +725,7 @@ def show_admin_plans(bot, message, *, guided=False):
         markup = types.InlineKeyboardMarkup(row_width=2)
         if guided:
             markup.row(types.InlineKeyboardButton("➕ Tambah paket", callback_data="adm:newplan:0"))
-            lines = ["📦 <b>Kelola Paket</b>", "Pilih nama paket untuk mengubahnya."]
+            lines = ["📦 <b>Kelola Paket</b>", "Ketuk nama paket untuk melihat detail dan mengubah isinya."]
             for plan in plans:
                 code = plan["code"]
                 name = plan["name"]
@@ -735,7 +735,7 @@ def show_admin_plans(bot, message, *, guided=False):
                     f"\n<b>{escape(name)}</b> · {status}\n{plan['duration_days']} hari · {_format_rupiah(int(plan['price']))}"
                 )
                 markup.row(
-                    types.InlineKeyboardButton(f"✏️ {name[:30]}", callback_data=f"adm:plan:{code}"),
+                    types.InlineKeyboardButton(f"🔎 {name[:30]}", callback_data=f"adm:plan:{code}"),
                     types.InlineKeyboardButton(action, callback_data=f"adm:{mode}:{code}"),
                 )
             bot.reply_to(message, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
@@ -747,6 +747,50 @@ def show_admin_plans(bot, message, *, guided=False):
         bot.reply_to(message, _admin_plan_text(plans), parse_mode="HTML", reply_markup=markup)
     except Exception as exc:
         bot.reply_to(message, f"⚠️ Gagal membaca paket: {exc}")
+
+
+def show_admin_plan_details(bot, message, plan, *, updated=False):
+    if not _is_admin_user(message.chat.id):
+        return
+    code = plan["code"]
+    status = "Aktif" if plan["is_active"] else "Nonaktif"
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("💰 Ubah Harga", callback_data=f"adm:planprice:{code}"),
+        types.InlineKeyboardButton("✏️ Ubah Nama", callback_data=f"adm:planname:{code}"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("📅 Ubah Durasi", callback_data=f"adm:plandays:{code}"),
+        types.InlineKeyboardButton("‹ Kelola Paket", callback_data="adm:plans:0"),
+    )
+    heading = "✅ Perubahan disimpan.\n\n" if updated else ""
+    text = (
+        f"{heading}<b>{escape(plan['name'])}</b>\n"
+        f"Harga <b>{_format_rupiah(int(plan['price']))}</b>\n"
+        f"Durasi {plan['duration_days']} hari · {status}\n"
+        f"Kode <code>{escape(code)}</code>"
+    )
+    bot.reply_to(message, text, parse_mode="HTML", reply_markup=markup)
+
+
+def edit_admin_plan_field(bot, message, plan, field, value):
+    if not _is_admin_user(message.chat.id) or field not in {"name", "price", "duration_days"}:
+        return
+    try:
+        code = requests.utils.quote(_normalize_code(plan["code"]), safe="")
+        version = requests.utils.quote(plan["updated_at"], safe="")
+        rows = _patch(
+            f"subscription_plans?code=eq.{code}&updated_at=eq.{version}",
+            {field: value, "updated_at": datetime.now(timezone.utc).isoformat()},
+        )
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        print(f"Failed to edit subscription plan field: {exc}")
+        bot.reply_to(message, "Perubahan gagal disimpan. Buka detail paket dan coba lagi.")
+        return
+    if not rows:
+        bot.reply_to(message, "Paket sudah berubah sejak dibuka. Buka detail paket lagi untuk melihat nilainya.")
+        return
+    show_admin_plan_details(bot, message, rows[0], updated=True)
 
 
 def change_admin_plan_status(bot, message, code, active):

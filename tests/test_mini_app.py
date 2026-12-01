@@ -433,6 +433,63 @@ class MiniAppTests(unittest.TestCase):
                 bot.process_new_callback_query([telegram_callback(confirm)])
                 add_plan.assert_called_once()
 
+    def test_plan_details_edit_each_field_independently_and_check_version(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        plan = {
+            "code": "pro30", "name": "Paket Bulanan", "duration_days": 30, "price": 30000,
+            "is_active": True, "updated_at": "2026-12-01T00:00:00+00:00",
+        }
+
+        def store(_path, payload):
+            plan.update(payload)
+            return [plan.copy()]
+
+        with (
+            patch.object(database, "get_user_settings", return_value={"role": "admin"}),
+            patch.object(payments, "ADMIN_CHAT_ID", "42"),
+            patch.object(payments, "get_all_plans", side_effect=lambda: [plan.copy()]),
+            patch.object(payments, "get_plan", side_effect=lambda _code: plan.copy()),
+            patch.object(payments, "_patch", side_effect=store) as update,
+            patch.object(bot, "reply_to", side_effect=lambda message, *_args, **_kwargs: message) as reply,
+            patch.object(bot, "answer_callback_query"),
+            patch.object(bot, "edit_message_reply_markup"),
+        ):
+            bot.process_new_messages([telegram_message(commands.BTN_ADMIN_PLANS)])
+            bot.process_new_callback_query([telegram_callback("adm:plan:pro30")])
+            detail = reply.call_args.args[1]
+            self.assertIn("Paket Bulanan", detail)
+            self.assertIn("30.000", detail)
+            for action, field, text, value in (
+                ("planprice", "price", "Rp 45.000", 45000),
+                ("planname", "name", "Paket Aktif & Hemat", "Paket Aktif & Hemat"),
+            ):
+                bot.process_new_callback_query([telegram_callback(f"adm:{action}:pro30")])
+                bot.process_new_messages([telegram_message(text)])
+                keyboard = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"]
+                self.assertIn(" → ", reply.call_args.args[1])
+                version = plan["updated_at"]
+                confirmation = keyboard[0][0]["callback_data"]
+                bot.process_new_callback_query([telegram_callback(confirmation)])
+                path, mutation = update.call_args.args
+                self.assertIn("updated_at=eq." + payments.requests.utils.quote(version, safe=""), path)
+                self.assertEqual(set(mutation), {field, "updated_at"})
+                self.assertEqual(mutation[field], value)
+                self.assertIn("Perubahan disimpan", reply.call_args.args[1])
+            self.assertEqual(plan["price"], 45000)
+            self.assertEqual(plan["duration_days"], 30)
+            self.assertIn("Paket Aktif &amp; Hemat", reply.call_args.args[1])
+
+            update.side_effect = None
+            update.return_value = []
+            bot.process_new_callback_query([telegram_callback("adm:planprice:pro30")])
+            bot.process_new_messages([telegram_message("40000")])
+            confirmation = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"]
+            bot.process_new_callback_query([telegram_callback(confirmation)])
+            self.assertIn("Paket sudah berubah", reply.call_args.args[1])
+            self.assertEqual(plan["price"], 45000)
+
     def test_user_list_opens_guided_actions_and_cancels_old_confirmations(self):
         bot = TeleBot("123:offline-test", threaded=False)
         commands = mini_app.commands

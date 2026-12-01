@@ -1936,7 +1936,7 @@ def register_handlers(bot):
 
             prompt_menu_input(message, "Berapa hari masa aktif yang ingin diberikan?", confirm_days, r"[1-9]\d{0,5}")
 
-    def guide_admin_plan(message, code=None):
+    def guide_admin_plan(message, code=None, *, field=None):
         import payments
 
         try:
@@ -1946,6 +1946,9 @@ def register_handlers(bot):
             return
         if code and not current:
             bot.reply_to(message, "Paket ini sudah tidak tersedia. Buka Kelola Paket lagi.")
+            return
+        if current and field is None:
+            payments.show_admin_plan_details(bot, message, current)
             return
 
         def valid_days(value):
@@ -1962,12 +1965,31 @@ def register_handlers(bot):
             ("duration_days", "Berapa hari durasi paket? Masukkan angka 1–3650.", valid_days),
             ("price", "Berapa harga paket? Contoh Rp 30.000.", valid_price),
         ]
-        if not current:
-            fields.append((
-                "code", "Kirim - untuk kode paket otomatis, atau ketik kode sendiri seperti pro30.",
-                lambda value: value == "-" or bool(re.fullmatch(r"[a-z0-9_-]{1,24}", value)),
-            ))
-        values = {"code": code}
+        if current:
+            _, question, validate = next(entry for entry in fields if entry[0] == field)
+            label, format_value, parse_value = {
+                "name": ("Nama", str, str),
+                "duration_days": ("Durasi", lambda value: f"{value} hari", int),
+                "price": ("Harga", calculator.format_price, calculator.parse_price),
+            }[field]
+            previous = format_value(current[field])
+
+            def confirm_field(reply, text):
+                value = parse_value(text)
+                summary = f"{current['name']}\n{label} {previous} → {format_value(value)}"
+                confirm_admin_change(
+                    reply, "billing", summary,
+                    lambda origin: payments.edit_admin_plan_field(bot, origin, current, field, value),
+                )
+
+            prompt_menu_input(message, f"{question}\nSaat ini {previous}.", confirm_field, validate=validate)
+            return
+
+        fields.append((
+            "code", "Kirim - untuk kode paket otomatis, atau ketik kode sendiri seperti pro30.",
+            lambda value: value == "-" or bool(re.fullmatch(r"[a-z0-9_-]{1,24}", value)),
+        ))
+        values = {}
 
         def ask(reply, index):
             if index == len(fields):
@@ -1975,27 +1997,21 @@ def register_handlers(bot):
                 days = int(values["duration_days"])
                 price = calculator.parse_price(str(values["price"]))
                 plan_code = values["code"] if values["code"] != "-" else f"pro{days}-{token_hex(4)}"
-                verb = "Ubah paket" if current else "Buat paket"
-                action = payments.edit_admin_plan if current else payments.add_admin_plan
-                summary = f"{verb} {name} ({plan_code})\n{days} hari · {calculator.format_price(price)}"
+                summary = f"Buat paket {name} ({plan_code})\n{days} hari · {calculator.format_price(price)}"
                 confirm_admin_change(
                     reply, "billing", summary,
-                    lambda origin: action(bot, origin, f"{plan_code}|{name}|{days}|{price}"),
+                    lambda origin: payments.add_admin_plan(bot, origin, f"{plan_code}|{name}|{days}|{price}"),
                 )
                 return
             key, question, validate = fields[index]
-            existing = current.get(key) if current else None
-            if existing is not None:
-                display = calculator.format_price(int(existing)) if key == "price" else existing
-                question += f"\nSaat ini {display}. Kirim - untuk tetap memakai nilai ini."
 
             def capture(origin, value):
-                values[key] = existing if value == "-" and existing is not None else value
+                values[key] = value
                 ask(origin, index + 1)
 
             prompt_menu_input(
                 reply, question, capture,
-                validate=lambda value: (value == "-" and existing is not None) or validate(value),
+                validate=validate,
             )
 
         ask(message, 0)
@@ -2035,7 +2051,11 @@ def register_handlers(bot):
             return
         user_action = mode in {"user", "add", "extend", "suspend"} and re.fullmatch(r"[1-9]\d{0,19}", value)
         user_list = mode == "users" and re.fullmatch(r"\d{1,6}", value)
-        plan_action = mode in {"plan", "planon", "planoff", "newplan"} and re.fullmatch(r"[a-z0-9_-]{1,24}", value)
+        plan_fields = {"planprice": "price", "planname": "name", "plandays": "duration_days"}
+        plan_action = (
+            mode in {"plan", "planon", "planoff", "newplan", "plans", *plan_fields}
+            and re.fullmatch(r"[a-z0-9_-]{1,24}", value)
+        )
         if not ((accounts and (user_action or user_list)) or (billing and plan_action)):
             bot.answer_callback_query(call.id, "Menu admin ini tidak tersedia.", show_alert=True)
             return
@@ -2046,10 +2066,13 @@ def register_handlers(bot):
             show_admin_users(message, int(value))
         elif user_action:
             guide_admin_user(message, mode, value)
-        elif mode == "plan":
-            guide_admin_plan(message, value)
+        elif mode == "plan" or mode in plan_fields:
+            guide_admin_plan(message, value, field=plan_fields.get(mode))
         elif mode == "newplan":
             guide_admin_plan(message)
+        elif mode == "plans":
+            import payments
+            payments.show_admin_plans(bot, message, guided=True)
         else:
             import payments
             active = mode == "planon"
