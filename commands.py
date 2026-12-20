@@ -87,7 +87,10 @@ MENU_BUTTON_TEXTS = {
 
 
 def reply_keyboard(*rows):
-    keyboard = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    # Hide after a selection while keeping Telegram's keyboard toggle available.
+    keyboard = types.ReplyKeyboardMarkup(
+        resize_keyboard=True, is_persistent=False, one_time_keyboard=True,
+    )
     for row in rows:
         keyboard.row(*(types.KeyboardButton(label) for label in row))
     return keyboard
@@ -1112,7 +1115,9 @@ def register_handlers(bot):
             help_text = (
                 "🤖 <b>VENTEDAILY STOCK MONITOR</b>\n"
                 f"🟢 Status Akun: <b>Aktif ({sisa_info})</b>\n"
-                "\nPilih tombol di bawah. Untuk cek stok cepat, ketik nama produk seperti <code>sasmita</code>.\n\n"
+                "\nKetuk ikon keyboard di kolom pesan untuk membuka atau menutup tombol. "
+                "Ketik /menu untuk kembali ke menu utama.\n"
+                "Untuk cek stok cepat, ketik nama produk seperti <code>sasmita</code>.\n\n"
                 "• <b>Dashboard</b> dan <b>Cek Pesanan</b> membuka Mini App.\n"
                 "• <b>Riwayat Stok</b> memuat produk baru, restock, dan pantauan.\n"
                 "• <b>Laporan</b> memuat perubahan harian, laporan mingguan, dan pilihan tanggal.\n"
@@ -1162,7 +1167,8 @@ def register_handlers(bot):
             if cmd in ('/start', '/menu'):
                 bot.send_message(
                     chat_id,
-                    "Pilih tombol di bawah untuk mengelola akun atau langganan.",
+                    "Pilih tombol untuk mengelola akun atau langganan. Ketuk ikon keyboard di kolom pesan "
+                    "untuk membuka atau menutup tombol.",
                     reply_markup=get_main_keyboard(False, is_admin=has_admin_menu, can_trial=can_trial)
                 )
 

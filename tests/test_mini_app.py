@@ -348,6 +348,28 @@ class MiniAppTests(unittest.TestCase):
                 "web_app": {"url": "https://example.com/mini/?source=bot&view=cek-pesanan"},
             })
 
+    def test_reply_menus_hide_after_use_and_remain_reopenable(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        with (
+            patch.object(database, "get_user_settings", return_value={"role": "admin"}),
+            patch.object(bot, "reply_to") as reply,
+        ):
+            for button in ("/menu", commands.BTN_ADMIN, commands.BTN_ADMIN_ACCOUNTS,
+                           commands.BTN_MENU, commands.BTN_RIWAYAT, commands.BTN_LANGGANAN):
+                with self.subTest(button=button):
+                    reply.reset_mock()
+                    bot.process_new_messages([telegram_message(button)])
+                    markup = json.loads(reply.call_args.kwargs["reply_markup"].to_json())
+                    self.assertTrue(markup["keyboard"])
+                    self.assertFalse(markup["is_persistent"])
+                    self.assertTrue(markup["one_time_keyboard"])
+                    self.assertNotIn("remove_keyboard", markup)
+            inactive = json.loads(commands.get_main_keyboard(False).to_json())
+            self.assertTrue(inactive["one_time_keyboard"])
+            self.assertFalse(inactive["is_persistent"])
+
     def test_bot_buttons_open_submenus_apply_dates_and_return_to_main(self):
         bot = TeleBot("123:offline-test", threaded=False)
         commands = mini_app.commands
