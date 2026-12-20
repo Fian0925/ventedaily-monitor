@@ -212,7 +212,7 @@ def _ordered_sizes(sizes_dict):
     return ordered + extras
 
 
-PRODUCT_COLORS = (
+PRODUCT_COLORS = sorted((
     'Dusty Pink', 'Baby Pink', 'Baby Blue', 'Cool Mint', 'Deep Red',
     'Dark Grey', 'Light Grey', 'Army Green', 'Soft Pink', 'Hot Pink',
     'Dusty Purple', 'Cream Gold', 'Dark Brown', 'Dark Choco',
@@ -224,7 +224,13 @@ PRODUCT_COLORS = (
     'Charcoal', 'Lavender', 'Burgundy', 'Khaki', 'Peach', 'Coral',
     'Caramel', 'Coffee', 'Denim', 'Plum', 'Hazelnut', 'Espresso',
     'Coksu', 'Mint', 'Milo', 'Teracotta', 'Terracotta', 'Mauve', 'Nude', 'Oat',
-)
+    'Taupe', 'Stone', 'Mahogany', 'Creame', 'Latte', 'Rose', 'Peanut', 'Avocado',
+    'Rosewood', 'Emerald', 'Bone', 'Vanilla', 'Cappucino', 'Almond', 'Berry',
+    'Beige', 'Ocean', 'Millo', 'Army', 'Smoke', 'Matcha', 'Blush', 'Grape',
+    'Wood', 'Salem', 'Dove', 'Moccachino', 'Butter', 'Lemon', 'Midnight',
+    'Pistacio', 'Orchid', 'Cherry', 'Terracota', 'Frappucino', 'Turqoise',
+    'Redwood', 'Gold', 'Walnut', 'Sand', 'Mocha',
+), key=len, reverse=True)
 
 
 def split_product_color(base, colors=PRODUCT_COLORS):
@@ -246,7 +252,11 @@ def _group_products_by_variant(products):
     for nama, info in products:
         base, size = split_product_size(nama)
 
-        variant_base, color = split_product_color(base)
+        color = info.get("color")
+        if color and base.casefold().endswith(" " + color.casefold()):
+            variant_base = base[:-len(color)].rstrip()
+        else:
+            variant_base, color = split_product_color(base)
         groups[variant_base, info['harga']][color or "-"][size] = info['stock']
 
     return groups
@@ -395,18 +405,66 @@ def _activate_trial_for_user(bot, chat_id, reply_to=None):
         bot.send_message(chat_id, welcome_trial, parse_mode="HTML", reply_markup=get_main_keyboard(True))
 
 
+def _matching_products(data, query):
+    """Match each word independently, but never match size L against XL."""
+    terms = re.findall(r"[^\W_]+", query.casefold())
+    if not terms:
+        return []
+    sizes = {size.casefold() for size in SIZE_ORDER}
+    matches = []
+    for name, item in data.items():
+        if is_defect_variant(name, item.get("stock")):
+            continue
+        _, size = split_product_size(name)
+        text = name.casefold()
+        if all((term == size.casefold() if term in sizes else term in text) for term in terms):
+            matches.append((name, item))
+    return matches
+
+
+def _search_filters(kb, query, groups):
+    # Offer refinements only for a small set of related models and colors.
+    models = sorted({re.sub(r"^\([^)]+\)\s*", "", name) for name, _ in groups})
+    colors = sorted({color for row in groups.values() for color in row if color != "-"})
+    for options in (models, colors):
+        if not 2 <= len(options) <= 6:
+            continue
+        buttons = []
+        for option in options:
+            extra = [word for word in option.split() if word.casefold() not in query.split()]
+            if not extra:
+                continue
+            label = " ".join(extra)
+            value = f"qstock:{query} {label.casefold()}"
+            if len(value.encode()) <= 64:
+                buttons.append(types.InlineKeyboardButton(label, callback_data=value))
+        if buttons:
+            width = 4 if len(buttons) == 4 and all(len(b.text) <= 6 for b in buttons) else 2
+            kb.add(*buttons, row_width=width)
+
+
+def _available_sizes(sizes):
+    parts = []
+    for status, icon in (("aman", "✅"), ("ready", "⚠️")):
+        labels = [escape(_format_size_label(size)) for size in _ordered_sizes(sizes)
+                  if sizes[size].casefold() == status]
+        if labels:
+            parts.append(icon + (" " + " · ".join(labels) if labels != ["-"] else ""))
+    return "   ".join(parts)
+
+
 def _run_search(bot, chat_id, query, reply_to=None):
     """Jalankan pencarian produk dan tampilkan tombol cepat Katalog & Hitung Harga."""
-    query = query.strip().lower()
+    query = " ".join(query.casefold().split())
     if not query:
-        msg = "🔍 Ketik langsung <b>nama produk</b> yang ingin dicari.\nContoh: <code>sasmita</code> atau <code>abimaya</code>"
+        msg = "🔍 Ketik langsung <b>nama produk</b> yang ingin dicari.\nContoh <code>nirmala latte</code>, <code>nirmala dad</code> atau <code>nirmala dad latte XL</code>."
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
         else:
             bot.send_message(chat_id, msg, parse_mode="HTML")
         return
 
-    data = database.load_catalog_snapshot()
+    data = database.load_catalog_snapshot(with_identity=True)
     if data is None:
         msg = "⚠️ Data produk sedang dimuat dari server, coba beberapa saat lagi."
         if reply_to:
@@ -415,11 +473,11 @@ def _run_search(bot, chat_id, query, reply_to=None):
             bot.send_message(chat_id, msg)
         return
 
-    results = [(k, v) for k, v in data.items() if query in k.lower()]
+    results = _matching_products(data, query)
     if not results:
         msg = (
-            f"😔 Tidak menemukan produk dengan kata kunci <b>\"{query}\"</b>.\n"
-            f"💡 Coba ketik sebagian nama saja (misal 1 kata utama)."
+            f"😔 Tidak menemukan produk dengan kata kunci <b>\"{escape(query)}\"</b>.\n"
+            "💡 Coba kurangi kata kunci, warna, atau ukuran."
         )
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
@@ -429,42 +487,33 @@ def _run_search(bot, chat_id, query, reply_to=None):
 
     ready = [(k, v) for k, v in results if v.get('stock', '').lower() in ['aman', 'ready']]
     if not ready:
-        msg = f"😔 Produk <b>\"{query}\"</b> ditemukan ({len(results)} varian), tetapi saat ini semuanya sedang <b>HABIS</b>."
+        msg = f"😔 Produk <b>\"{escape(query)}\"</b> ditemukan ({len(results)} varian), tetapi saat ini semuanya sedang <b>HABIS</b>."
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
         else:
             bot.send_message(chat_id, msg, parse_mode="HTML")
         return
 
-    reply = f"🔍 <b>Hasil Pencarian: \"{query}\"</b>\n━━━━━━━━━━━━━━━━━━━━━\n\n"
     groups = _group_products_by_variant(ready)
-
+    first_name, _ = next(iter(groups))
+    category = re.match(r"^\(([^)]+)\)\s+", first_name)
+    prefix = category[0] if category and all(name.startswith(category[0]) for name, _ in groups) else ""
+    summary = f"{len(ready)} varian tersedia"
+    if prefix:
+        summary = f"{category[1]} · {summary}"
+    lines = [
+        f'🔍 <b>Hasil Pencarian “{escape(query)}”</b>',
+        escape(summary),
+        '✅ Aman   ⚠️ Ready (maks. 1 pcs)',
+    ]
     for variant_base, harga in sorted(groups):
-        colors = groups[variant_base, harga]
-        reply += f"📦 <b>{variant_base}</b> — {harga}\n"
-
-        for warna in sorted(colors.keys()):
-            sizes = colors[warna]
-            size_display = []
-            for sz in _ordered_sizes(sizes):
-                stock = sizes[sz].lower()
-                icon = "✅" if stock == "aman" else "⚠️"
-                sz_lbl = _format_size_label(sz)
-                if sz_lbl != "-":
-                    size_display.append(f"{sz_lbl}{icon}")
-                else:
-                    size_display.append(f"Ready{icon}")
-            if size_display:
-                if warna != "-":
-                    reply += f"  • {warna}: {' '.join(size_display)}\n"
-                else:
-                    reply += f"  • {' '.join(size_display)}\n"
-        reply += "\n"
-
-    reply += f"📊 Total Varian Ready: <b>{len(ready)}</b>\n"
-    reply += "<i>✅ = Stok Aman (Banyak) | ⚠️ = Stok Ready (Limit 1 pcs)</i>"
-
+        lines.append(f"\n<b>{escape(variant_base.removeprefix(prefix))}</b>  ·  {escape(harga)}")
+        for color, sizes in sorted(groups[variant_base, harga].items()):
+            label = f"{escape(color)}   " if color != "-" else ""
+            lines.append(label + _available_sizes(sizes))
+    reply = "\n".join(lines)
     kb = types.InlineKeyboardMarkup(row_width=2)
+    _search_filters(kb, query, groups)
     kb.add(
         types.InlineKeyboardButton("📋 Buat Teks Katalog", callback_data=_safe_cb("qkatalog", query)),
         types.InlineKeyboardButton("🧮 Hitung Harga Jual", callback_data=_safe_cb("qhitung", query)),
@@ -475,7 +524,7 @@ def _run_search(bot, chat_id, query, reply_to=None):
 
 def _run_katalog(bot, chat_id, query, reply_to=None):
     """Generate katalog bersih khusus pembeli WA (tanpa menyebut supplier Ventedaily)."""
-    query = query.strip().lower()
+    query = " ".join(query.casefold().split())
     if not query:
         msg = "⚠️ Ketik nama produk/koleksi yang ingin dibuatkan katalog.\nContoh: <code>/katalog sasmita</code>"
         if reply_to:
@@ -484,16 +533,16 @@ def _run_katalog(bot, chat_id, query, reply_to=None):
             bot.send_message(chat_id, msg, parse_mode="HTML")
         return
 
-    data = database.load_catalog_snapshot()
+    data = database.load_catalog_snapshot(with_identity=True)
     if data is None:
         bot.send_message(chat_id, "⚠️ Data produk belum tersedia.")
         return
 
-    results = [(k, v) for k, v in data.items() if query in k.lower()]
+    results = _matching_products(data, query)
     ready = [(k, v) for k, v in results if v.get('stock', '').lower() in ['aman', 'ready']]
 
     if not ready:
-        msg = f"📭 Tidak ada produk <b>\"{query}\"</b> yang ready saat ini."
+        msg = f"📭 Tidak ada produk <b>\"{escape(query)}\"</b> yang ready saat ini."
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
         else:
@@ -523,7 +572,7 @@ def _run_katalog(bot, chat_id, query, reply_to=None):
             modal_plus = calculator.parse_price(harga_str) + config.BIAYA_TAMBAHAN
             price_label = calculator.format_price(modal_plus) if modal_plus > 0 else harga_str
 
-        reply += f"✨ <b>{variant_base}</b> — {price_label}\n"
+        reply += f"✨ <b>{escape(variant_base)}</b> — {price_label}\n"
         for warna in sorted(colors.keys()):
             sizes = colors[warna]
             size_display = []
@@ -538,7 +587,7 @@ def _run_katalog(bot, chat_id, query, reply_to=None):
 
             if size_display:
                 if warna != "-":
-                    reply += f"  • {warna}: {' '.join(size_display)}\n"
+                    reply += f"  • {escape(warna)}: {' '.join(size_display)}\n"
                 else:
                     reply += f"  • {' '.join(size_display)}\n"
         reply += "\n"
@@ -622,11 +671,10 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
         bot.send_message(chat_id, "⚠️ Masukkan nama produk. Contoh: <code>/hitung sasmita 20%</code>", parse_mode="HTML")
         return
 
-    matches = [(k, v) for k, v in data.items() if query in k.lower() and v.get('stock', '').lower() in ['aman', 'ready']]
+    results = _matching_products(data, query)
+    matches = [(k, v) for k, v in results if v.get("stock", "").lower() in ("aman", "ready")] or results
     if not matches:
-        matches = [(k, v) for k, v in data.items() if query in k.lower()]
-    if not matches:
-        msg = f"❌ Produk <b>\"{query}\"</b> tidak ditemukan."
+        msg = f"❌ Produk <b>\"{escape(query)}\"</b> tidak ditemukan."
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
         else:
@@ -661,7 +709,7 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
     reply = (
         f"🧮 <b>KALKULASI HARGA JUAL</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔍 Produk: <b>\"{query}\"</b>\n"
+        f"🔍 Produk: <b>\"{escape(query)}\"</b>\n"
         f"🎯 Target Profit: <b>{profit_label}</b>{' <i>(Simulasi)</i>' if used_simulation else ''}\n"
         f"🏪 Marketplace: <b>{mp_name}</b> (Admin {user_fee}%)\n\n"
     )
@@ -671,7 +719,7 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
         if not calc:
             continue
         reply += (
-            f"📦 <b>{variant_name}</b>\n"
+            f"📦 <b>{escape(variant_name)}</b>\n"
             f"   Modal: {harga_str} + {calculator.format_price(biaya)} = {calculator.format_price(calc['modal'])}\n"
             f"   🏷️ Harga Jual: <b>{calculator.format_price(calc['harga_jual'])}</b>\n"
             f"   💰 Potongan Admin: -{calculator.format_price(calc['admin_fee'])}\n"
@@ -963,6 +1011,8 @@ def register_handlers(bot):
     admin_drafts = {}
     admin_lock = Lock()
     profile_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="admin-profile")
+    search_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="admin-search")
+    user_searches = {}
 
     @lru_cache(maxsize=512)
     def lookup_profile(chat_id, time_bucket):
@@ -1537,7 +1587,10 @@ def register_handlers(bot):
 
     @bot.message_handler(commands=['users'])
     def handle_users(message):
-        if message.chat.type == "private" and _check_admin(bot, message):
+        parts = message.text.split(maxsplit=1)
+        if len(parts) == 2:
+            search_admin_users(message, parts[1])
+        elif message.chat.type == "private" and _check_admin(bot, message):
             show_admin_users(message)
 
     @bot.message_handler(commands=['statistik'])
@@ -1699,6 +1752,12 @@ def register_handlers(bot):
     def callback_act_trial(call):
         bot.answer_callback_query(call.id)
         _activate_trial_for_user(bot, call.message.chat.id)
+
+    @bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("qstock:"))
+    def callback_quick_stock(call):
+        bot.answer_callback_query(call.id)
+        if call.message and _check_subscription(bot, call.message):
+            _run_search(bot, call.message.chat.id, call.data.split(":", 1)[1])
 
     @bot.callback_query_handler(func=lambda call: call.data.startswith('qkatalog:'))
     def callback_quick_katalog(call):
@@ -1915,14 +1974,82 @@ def register_handlers(bot):
         )
         bot.reply_to(message, f"{summary}\n\nPeriksa dulu, lalu pilih Konfirmasi atau Batal.", reply_markup=markup)
 
-    def show_admin_users(message, page=0):
-        users = [user for user in database.get_all_users() if re.fullmatch(r"[1-9]\d{0,19}", str(user.get("chat_id", "")))]
+    def admin_user_rows():
+        return [user for user in database.get_all_users()
+                if re.fullmatch(r"[1-9][0-9]{0,19}", str(user.get("chat_id", "")))]
+
+    def search_admin_users(message, query):
+        # The prompt can be answered after the admin's permissions have changed.
+        if message.chat.type != "private" or not _check_admin(bot, message):
+            return
+        query = " ".join(query.split())
+        terms = query.lstrip("@").casefold().split()
+        if not terms or len(query) > 100:
+            bot.reply_to(message, "Ketik nama atau username hingga 100 karakter. Contoh /users @ayu_store")
+            return
+        users = admin_user_rows()
+        ids = [str(u["chat_id"]) for u in users]
+        if not ids:
+            bot.reply_to(message, "Daftar pengguna belum tersedia.")
+            return
+        admin_id = message.chat.id
+        token = token_hex(6)
+        with admin_lock:
+            user_searches[admin_id] = (token, None)
+
+        def scan():
+            matches = set()
+            unavailable = 0
+            for start in range(0, len(ids), 8):
+                with admin_lock:
+                    if user_searches.get(admin_id) != (token, None):
+                        return
+                batch = ids[start:start + 8]
+                profiles = admin_profiles(batch)
+                unavailable += len(batch) - len(profiles)
+                for uid, (username, name, _) in profiles.items():
+                    fields = username if query.startswith("@") else f"{username} {name}"
+                    if all(term in fields.casefold() for term in terms):
+                        matches.add(uid)
+                if start + 8 < len(ids) and len(ids) > 16:
+                    time.sleep(0.5)
+            if not _check_admin(bot, message):
+                return
+            with admin_lock:
+                if user_searches.get(admin_id) != (token, None):
+                    return
+                user_searches[admin_id] = (token, (query, matches, unavailable, time.monotonic() + 300))
+            show_admin_users(message, search=token, users=users)
+
+        if len(ids) > 16:
+            bot.reply_to(message, "🔎 Mencari di seluruh halaman pengguna…")
+            search_pool.submit(scan)
+        else:
+            scan()
+
+    def show_admin_users(message, page=0, search=None, users=None):
+        if users is None:
+            users = admin_user_rows()
         if not users:
             bot.reply_to(message, "Belum ada pengguna yang bisa ditampilkan.")
             return
         users.sort(key=lambda user: int(user["chat_id"]))
+        heading = f"👥 Daftar Pengguna · {len(users)} total"
+        prefix = "adm:users:"
+        if search:
+            with admin_lock:
+                token, result = user_searches.get(message.chat.id, (None, None))
+            if token != search or not result or time.monotonic() >= result[3]:
+                bot.reply_to(message, "Hasil pencarian sudah kedaluwarsa. Buka /users untuk mencari lagi.")
+                return
+            query, matches, unavailable, _ = result
+            users = [u for u in users if str(u["chat_id"]) in matches]
+            heading = f"🔎 “{query}” · {len(users)} pengguna ditemukan"
+            if unavailable:
+                heading += f"\n{unavailable} profil tidak dapat diperiksa."
+            prefix = f"adm:found:{search}_"
         page_size = 8
-        last = (len(users) - 1) // page_size
+        last = max(0, (len(users) - 1) // page_size)
         page = min(page, last)
         visible = users[page * page_size:(page + 1) * page_size]
         profiles = admin_profiles(str(user["chat_id"]) for user in visible)
@@ -1934,6 +2061,8 @@ def register_handlers(bot):
             chat_id = str(user["chat_id"])
             username, name, _ = profiles.get(chat_id, ("", "", True))
             label = f"@{username}" if username else name or chat_id
+            if search and username and name:
+                label += f" · {name}"
             if len(label) > 33:
                 label = label[:32] + "…"
             if active and user.get("role") != "admin":
@@ -1943,20 +2072,23 @@ def register_handlers(bot):
                     status += f" · {plan}"
                 status += f" · {days} hari" if days > 0 else " · <1 hari"
             markup.row(types.InlineKeyboardButton(f"{label} · {status}", callback_data=f"adm:user:{chat_id}"))
+        controls = [types.InlineKeyboardButton("🔎 Cari Pengguna", callback_data="adm:find:0")]
+        if search:
+            controls.append(types.InlineKeyboardButton("Semua pengguna", callback_data="adm:users:0"))
+        markup.row(*controls)
         navigation = []
         if page:
-            navigation.append(types.InlineKeyboardButton("‹ Sebelumnya", callback_data=f"adm:users:{page - 1}"))
+            navigation.append(types.InlineKeyboardButton("‹ Sebelumnya", callback_data=f"{prefix}{page - 1}"))
         if page < last:
-            navigation.append(types.InlineKeyboardButton("Berikutnya ›", callback_data=f"adm:users:{page + 1}"))
+            navigation.append(types.InlineKeyboardButton("Berikutnya ›", callback_data=f"{prefix}{page + 1}"))
         if navigation:
             markup.row(*navigation)
-        bot.reply_to(
-            message,
-            f"👥 Daftar Pengguna · {len(users)} total\n"
-            f"Aktif {active_count} · Nonaktif {len(users) - active_count}\n\n"
-            f"Pilih pengguna untuk membuka profil atau mengelola langganan.\nHalaman {page + 1}/{last + 1}",
-            reply_markup=markup,
-        )
+        if users:
+            heading += (f"\nAktif {active_count} · Nonaktif {len(users) - active_count}\n\n"
+                        f"Pilih pengguna untuk membuka profil atau mengelola langganan.\nHalaman {page + 1}/{last + 1}")
+        else:
+            heading += "\nCoba sebagian nama atau username."
+        bot.reply_to(message, heading, reply_markup=markup)
 
     def guide_admin_user(message, mode, target=None):
         if target is None:
@@ -2098,18 +2230,25 @@ def register_handlers(bot):
             return
         user_action = mode in {"user", "add", "extend", "suspend"} and re.fullmatch(r"[1-9]\d{0,19}", value)
         user_list = mode == "users" and re.fullmatch(r"\d{1,6}", value)
+        find_user = mode == "find" and value == "0"
+        found_page = mode == "found" and re.fullmatch(r"([0-9a-f]{12})_(\d{1,6})", value)
         plan_fields = {"planprice": "price", "planname": "name", "plandays": "duration_days"}
         plan_action = (
             mode in {"plan", "planon", "planoff", "newplan", "plans", *plan_fields}
             and re.fullmatch(r"[a-z0-9_-]{1,24}", value)
         )
-        if not ((accounts and (user_action or user_list)) or (billing and plan_action)):
+        if not ((accounts and (user_action or user_list or find_user or found_page)) or (billing and plan_action)):
             bot.answer_callback_query(call.id, "Menu admin ini tidak tersedia.", show_alert=True)
             return
         clear_admin_draft(chat_id)
         bot.clear_step_handler_by_chat_id(chat_id)
         bot.answer_callback_query(call.id)
-        if user_list:
+        if find_user:
+            prompt_menu_input(message, "Ketik nama atau username pengguna. Contoh Ayu atau @ayu_store.",
+                              search_admin_users)
+        elif found_page:
+            show_admin_users(message, int(found_page[2]), search=found_page[1])
+        elif user_list:
             show_admin_users(message, int(value))
         elif user_action:
             guide_admin_user(message, mode, value)
@@ -2264,7 +2403,7 @@ def register_handlers(bot):
                 message,
                 "🔍 <b>Pencarian Cepat</b>\n\n"
                 "Langsung ketik <b>nama produk</b> yang ingin kamu cari di bawah (tidak perlu ketik /cari).\n"
-                "Contoh: <code>sasmita</code> atau <code>abimaya</code>",
+                "Contoh <code>nirmala latte</code>, <code>nirmala dad</code> atau <code>nirmala dad latte XL</code>.",
                 parse_mode="HTML"
             )
         elif txt == BTN_BARU:

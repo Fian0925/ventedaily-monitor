@@ -148,6 +148,46 @@ class MonitorRegressionTests(unittest.TestCase):
 
 
 class CommandRegressionTests(unittest.TestCase):
+    def test_stock_search_handles_nonadjacent_terms_and_exact_size_across_tools(self):
+        stock = {
+            "(Family) Nirmala Dad Latte SIZE Size L": {"stock": "Ready", "harga": "Rp 120.000"},
+            "(Family) Nirmala Dad Latte SIZE Size XL": {"stock": "Aman", "harga": "Rp 140.000"},
+            "(Family) Nirmala Dad Black SIZE Size L": {"stock": "Aman", "harga": "Rp 120.000"},
+            "(Family) Nirmala Bro Latte SIZE Size L": {"stock": "Aman", "harga": "Rp 95.000"},
+            "(Family) Nirmala Sis Latte SIZE Size L": {"stock": "Habis", "harga": "Rp 95.000"},
+            "(Defect) Nirmala Dad Latte SIZE Size L": {"stock": "Ready", "harga": "Rp 75.000"},
+        }
+        with (
+            patch.object(database, "load_snapshot", return_value=stock),
+            patch.object(database, "get_user_settings", return_value={"markup_value": 20}),
+        ):
+            bot = Mock()
+            commands._run_search(bot, 42, "nirmala Latte")
+            text = bot.send_message.call_args.args[1]
+            self.assertIn("Nirmala Dad</b>", text)
+            self.assertIn("Nirmala Bro</b>", text)
+            self.assertNotIn("Black", text)
+            self.assertNotIn("Sis", text)
+            self.assertNotIn("Defect", text)
+            self.assertIn("Latte   ⚠️ L", text)
+            for command in (commands._run_search, commands._run_katalog, commands._run_hitung):
+                with self.subTest(command=command.__name__):
+                    bot = Mock()
+                    command(bot, 42, "L  Latte, NIRMALA dad")
+                    text = bot.send_message.call_args.args[1]
+                    self.assertIn("Nirmala Dad", text)
+                    for other in ("Bro", "Sis", "Black", "XL", "140.000", "Defect"):
+                        self.assertNotIn(other, text)
+
+    def test_dynamic_color_keeps_its_whole_label_and_public_snapshot_format(self):
+        name = "(Family) Nirmala Dad Warm Latte SIZE Size L"
+        item = {"stock": "Ready", "harga": "Rp 120.000", "color": "Warm Latte"}
+        with patch.object(database, "load_snapshot", return_value={name: item}):
+            self.assertNotIn("color", database.load_catalog_snapshot()[name])
+            bot = Mock()
+            commands._run_search(bot, 42, "nirmala latte")
+            self.assertIn("Warm Latte   ⚠️ L", bot.send_message.call_args.args[1])
+
     def test_search_and_catalog_keep_each_variants_price(self):
         stock = {
             "Produk Blue SIZE L": {"stock": "Aman", "harga": "Rp 100.000"},

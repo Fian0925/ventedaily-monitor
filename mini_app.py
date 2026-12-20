@@ -17,14 +17,6 @@ import database
 
 mini_app = Blueprint("mini_app", __name__, url_prefix="/mini")
 AUTH_MAX_AGE_SECONDS = 3600
-CATALOG_COLORS = sorted((*commands.PRODUCT_COLORS,
-    'Taupe', 'Stone', 'Mahogany', 'Creame', 'Latte', 'Rose', 'Peanut', 'Avocado',
-    'Rosewood', 'Emerald', 'Bone', 'Vanilla', 'Cappucino', 'Almond', 'Berry',
-    'Beige', 'Ocean', 'Millo', 'Army', 'Smoke', 'Matcha', 'Blush', 'Grape',
-    'Wood', 'Salem', 'Dove', 'Moccachino', 'Butter', 'Lemon', 'Midnight',
-    'Pistacio', 'Orchid', 'Cherry', 'Terracota', 'Frappucino', 'Turqoise',
-    'Redwood', 'Gold', 'Walnut', 'Sand', 'Mocha',
-), key=len, reverse=True)
 MAX_RUPIAH = 1_000_000_000
 
 
@@ -168,7 +160,7 @@ def product_details(name, item):
     if size == "-" and (size_suffix := re.search(r"\s+(ALL|FREE)\s+SIZE$", base, re.IGNORECASE)):
         size = size_suffix.group(0).strip().upper()
         base = base[:size_suffix.start()]
-    product_name, color = commands.split_product_color(base, CATALOG_COLORS)
+    product_name, color = commands.split_product_color(base)
     cost = parse_rupiah(item.get("harga"))
     return {
         "id": name,

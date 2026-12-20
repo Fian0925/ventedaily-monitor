@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import runpy
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -489,6 +490,116 @@ class MiniAppTests(unittest.TestCase):
             bot.process_new_callback_query([telegram_callback(confirmation)])
             self.assertIn("Paket sudah berubah", reply.call_args.args[1])
             self.assertEqual(plan["price"], 45000)
+
+    def test_admin_search_by_name_username_and_filtered_pages(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        users = [{"chat_id": str(uid)} for uid in range(500, 511)]
+
+        def get_chat(uid):
+            if uid == 510:
+                raise requests.ReadTimeout()
+            return types.Chat.de_json({
+                "id": uid, "type": "private", "first_name": "Ayu" if uid != 500 else "Tari",
+                "last_name": "Widya", "username": "Toko_Merah" if uid == 509 else None,
+            })
+
+        with (
+            patch.object(database, "get_all_users", return_value=users),
+            patch.object(database, "get_user_settings", return_value={"role": "admin"}) as settings,
+            patch.object(bot, "get_chat", side_effect=get_chat) as lookup,
+            patch.object(bot, "reply_to", side_effect=lambda m, *args, **kwargs: m) as reply,
+            patch.object(bot, "answer_callback_query"),
+        ):
+            def buttons():
+                return [b for row in reply.call_args.kwargs["reply_markup"].keyboard for b in row]
+
+            bot.process_new_messages([telegram_message(commands.BTN_ADMIN_USERS)])
+            find = next(b for b in buttons() if "Cari Pengguna" in b.text)
+            bot.process_new_callback_query([telegram_callback(find.callback_data)])
+            bot.process_new_messages([telegram_message("  wIDy  AYU ")])
+            self.assertIn("9 pengguna ditemukan", reply.call_args.args[1])
+            self.assertIn("1 profil tidak dapat diperiksa", reply.call_args.args[1])
+            self.assertNotIn("adm:user:500", [b.callback_data for b in buttons()])
+            more = next(b.callback_data for b in buttons() if "Berikutnya" in b.text)
+            bot.process_new_callback_query([telegram_callback(more)])
+            self.assertIn("Halaman 2/2", reply.call_args.args[1])
+            self.assertIn("@Toko_Merah", buttons()[0].text)
+            self.assertEqual(buttons()[0].callback_data, "adm:user:509")
+            for query in ("@TOKO_mer", "merah"):
+                bot.process_new_messages([telegram_message("/users " + query)])
+                self.assertIn("1 pengguna ditemukan", reply.call_args.args[1])
+                self.assertEqual(buttons()[0].callback_data, "adm:user:509")
+            bot.process_new_messages([telegram_message("/users @ayu")])
+            self.assertIn("0 pengguna ditemukan", reply.call_args.args[1])
+            self.assertIn("adm:users:0", [b.callback_data for b in buttons()])
+            bot.process_new_callback_query([telegram_callback(more)])
+            self.assertIn("kedaluwarsa", reply.call_args.args[1])
+            bot.process_new_callback_query([telegram_callback(find.callback_data)])
+            lookup.reset_mock()
+            settings.return_value = {"role": "user"}
+            bot.process_new_messages([telegram_message("Ayu"), telegram_message("/users @toko")])
+            bot.process_new_callback_query([telegram_callback(find.callback_data)])
+            lookup.assert_not_called()
+
+    def test_large_admin_search_reaches_last_batch_in_background(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        mini_app.commands.register_handlers(bot)
+        users = [{"chat_id": str(uid)} for uid in range(500, 525)]
+        finished = threading.Event()
+
+        def reply(message, text, **kwargs):
+            if "pengguna ditemukan" in text:
+                finished.set()
+            return message
+
+        def get_chat(uid):
+            return types.Chat.de_json({"id": uid, "type": "private", "first_name": f"Member {uid}"})
+
+        with (
+            patch.object(database, "get_all_users", return_value=users),
+            patch.object(database, "get_user_settings", return_value={"role": "admin"}),
+            patch.object(bot, "get_chat", side_effect=get_chat),
+            patch.object(bot, "reply_to", side_effect=reply) as sent,
+        ):
+            bot.process_new_messages([telegram_message("/users Member 524")])
+            self.assertTrue(finished.wait(6))
+            self.assertIn("1 pengguna ditemukan", sent.call_args.args[1])
+            self.assertEqual(sent.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data, "adm:user:524")
+
+    def test_quick_stock_buttons_narrow_by_model_then_color(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        data = {f"(Family) Nirmala {model} {color} SIZE Size M": {"stock": "Aman", "harga": "Rp 120.000"}
+                for model in ("Bro", "Dad") for color in ("Black", "Latte")}
+        with (
+            patch.object(database, "load_snapshot", return_value=data) as load,
+            patch.object(database, "get_user_settings", return_value={"role": "admin"}) as settings,
+            patch.object(bot, "reply_to") as reply,
+            patch.object(bot, "send_message") as send,
+            patch.object(bot, "answer_callback_query"),
+        ):
+            bot.process_new_messages([telegram_message("Nirmala")])
+            buttons = [b for row in reply.call_args.kwargs["reply_markup"].keyboard for b in row]
+            self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in buttons))
+            dad = next(b for b in buttons if b.text == "Dad")
+            bot.process_new_callback_query([telegram_callback(dad.callback_data)])
+            self.assertIn("Nirmala Dad", send.call_args.args[1])
+            self.assertNotIn("Bro", send.call_args.args[1])
+            buttons = [b for row in send.call_args.kwargs["reply_markup"].keyboard for b in row]
+            latte = next(b for b in buttons if b.text == "Latte")
+            bot.process_new_callback_query([telegram_callback(latte.callback_data)])
+            self.assertIn("Latte", send.call_args.args[1])
+            self.assertNotIn("Black", send.call_args.args[1])
+            buttons = [b for row in send.call_args.kwargs["reply_markup"].keyboard for b in row]
+            self.assertEqual([b.callback_data for b in buttons],
+                             ["qkatalog:nirmala dad latte", "qhitung:nirmala dad latte"])
+            settings.return_value = {"role": "user", "plan_type": "suspended"}
+            load.reset_mock()
+            bot.process_new_callback_query([telegram_callback(latte.callback_data)])
+            load.assert_not_called()
 
     def test_admin_profiles_are_private_paginated_and_handle_missing_usernames(self):
         bot = TeleBot("123:offline-test", threaded=False)

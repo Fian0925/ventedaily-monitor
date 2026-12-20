@@ -59,7 +59,7 @@ def load_snapshot():
         return None
 
 
-def load_catalog_snapshot():
+def load_catalog_snapshot(*, with_identity=False):
     data = load_snapshot()
     if not data:
         try:
@@ -78,6 +78,8 @@ def load_catalog_snapshot():
         current = items.get(name)
         if current is None or stock_rank.get(stock.lower(), 0) > stock_rank.get(current["stock"].lower(), 0):
             items[name] = {"stock": stock, "harga": item.get("harga", "")}
+            if with_identity and item.get("color"):
+                items[name]["color"] = item["color"]
     return items
 
 
