@@ -264,6 +264,28 @@ class CommandRegressionTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 calculator.parse_profit(invalid)
 
+    def test_hitung_keeps_each_size_price_under_one_model(self):
+        stock = {
+            "(Family) Nirmala Dad Latte SIZE Size M": {"stock": "Aman", "harga": "Rp 100.000"},
+            "(Family) Nirmala Dad Latte SIZE Size XL": {"stock": "Ready", "harga": "Rp 120.000"},
+            "(Family) Nirmala Bro Latte SIZE Size XL": {"stock": "Ready", "harga": "Rp 90.000"},
+        }
+        with (
+            patch.object(database, "load_snapshot", return_value=stock),
+            patch.object(database, "get_user_settings", return_value={"admin_fee": 0}),
+            patch.object(commands.config, "BIAYA_TAMBAHAN", 0),
+        ):
+            bot = Mock()
+            commands._run_hitung(bot, 42, "nirmala dad 10%")
+            result = bot.send_message.call_args.args[1]
+            self.assertEqual(result.count("<b>Nirmala Dad</b>"), 1)
+            self.assertIn("Latte M · <b>Rp 110.000</b>", result)
+            self.assertIn("Latte XL · <b>Rp 132.000</b>", result)
+            self.assertNotIn("Nirmala Bro", result)
+            self.assertNotIn("PERBANDINGAN MARKETPLACE", result)
+            commands._run_hitung(bot, 42, "nirmala dad XL 10%")
+            self.assertIn("PERBANDINGAN MARKETPLACE", bot.send_message.call_args.args[1])
+
     def test_hitung_accepts_each_rupiah_format(self):
         stock = {"Produk SIZE L": {"stock": "Aman", "harga": "Rp 100.000"}}
         with (

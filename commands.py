@@ -262,6 +262,14 @@ def _group_products_by_variant(products):
     return groups
 
 
+def _common_category_prefix(groups):
+    first_name, _ = next(iter(groups))
+    category = re.match(r"^\([^)]+\)\s+", first_name)
+    if category and all(name.startswith(category[0]) for name, _ in groups):
+        return category[0]
+    return ""
+
+
 def is_defect_variant(name, status=""):
     return bool(
         re.search(r"\[\s*defect\s*\]|\(\s*defect\s*\)", name or "", re.IGNORECASE)
@@ -473,26 +481,26 @@ def _run_search(bot, chat_id, query, reply_to=None):
 
     groups = _group_products_by_variant(results)
     available = sum(item["stock"].strip().casefold() in ("aman", "ready") for _, item in results)
-    first_name, _ = next(iter(groups))
-    category = re.match(r"^\(([^)]+)\)\s+", first_name)
-    prefix = category[0] if category and all(name.startswith(category[0]) for name, _ in groups) else ""
+    prefix = _common_category_prefix(groups)
     summary = f"{available}/{len(results)} varian tersedia"
     if prefix:
-        summary = f"{category[1]} · {summary}"
+        summary = f"{prefix.strip()[1:-1]} · {summary}"
     lines = [
         f'🔍 <b>Hasil Pencarian “{escape(query)}”</b>',
         escape(summary),
         '✅ Aman   ⚠️ Ready (maks. 1)   ❌ Habis',
+        '━━━━━━━━━━━━━━━━━━━━━',
     ]
     for variant_base, harga in sorted(groups):
-        lines.append(f"\n<b>{escape(variant_base.removeprefix(prefix))}</b>  ·  {escape(harga)}")
+        lines.append(f"<b>{escape(variant_base.removeprefix(prefix))}</b>  ·  {escape(harga)}")
         colors = groups[variant_base, harga]
         width = max(map(len, colors))
         for color, sizes in sorted(colors.items()):
             # Telegram supports strikethrough outside monospace spans only.
             label = f"<code>{escape(color.ljust(width))} :</code> " if color != "-" else ""
             lines.append(label + _stock_sizes(sizes))
-    reply = "\n".join(lines)
+        lines.append("")
+    reply = "\n".join(lines).rstrip()
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("🧮 Hitung Harga Jual", callback_data=_safe_cb("qhitung", query)))
 
@@ -623,7 +631,7 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
             bot.send_message(chat_id, msg, parse_mode="HTML")
         return
 
-    data = database.load_catalog_snapshot()
+    data = database.load_catalog_snapshot(with_identity=True)
     if data is None:
         bot.send_message(chat_id, "⚠️ Data produk belum tersedia.")
         return
@@ -649,8 +657,7 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
         return
 
     results = _matching_products(data, query)
-    matches = [(k, v) for k, v in results if v.get("stock", "").lower() in ("aman", "ready")] or results
-    if not matches:
+    if not results:
         msg = f"❌ Produk <b>\"{escape(query)}\"</b> tidak ditemukan."
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
@@ -676,35 +683,48 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
     mp_name = calculator.MARKETPLACES.get(default_mp, calculator.MARKETPLACES['shopee'])['name']
     biaya = config.BIAYA_TAMBAHAN
 
-    variant_prices = {}
-    for k, v in matches:
-        harga = v.get('harga', '')
-        base = _strip_size_suffix(k)
-        if harga not in variant_prices:
-            variant_prices[harga] = base
+    groups = _group_products_by_variant(results)
+    prefix = _common_category_prefix(groups)
+    model_prices = defaultdict(dict)
+    for (model, cost), colors in groups.items():
+        model_prices[model][cost] = colors
 
     reply = (
-        f"🧮 <b>KALKULASI HARGA JUAL</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔍 Produk: <b>\"{escape(query)}\"</b>\n"
+        f"🧮 <b>Harga Jual “{escape(query)}”</b> · {len(model_prices)} model\n"
+        f"🏪 {mp_name} · Admin {user_fee:g}%\n"
         f"🎯 Target Profit: <b>{profit_label}</b>{' <i>(Simulasi)</i>' if used_simulation else ''}\n"
-        f"🏪 Marketplace: <b>{mp_name}</b> (Admin {user_fee}%)\n\n"
+        f"📦 Biaya tambahan {calculator.format_price(biaya)}/pcs\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
     )
 
-    for harga_str, variant_name in variant_prices.items():
-        calc = calculator.calculate_price(harga_str, profit_val, profit_type, user_fee, biaya)
-        if not calc:
-            continue
-        reply += (
-            f"📦 <b>{escape(variant_name)}</b>\n"
-            f"   Modal: {harga_str} + {calculator.format_price(biaya)} = {calculator.format_price(calc['modal'])}\n"
-            f"   🏷️ Harga Jual: <b>{calculator.format_price(calc['harga_jual'])}</b>\n"
-            f"   💰 Potongan Admin: -{calculator.format_price(calc['admin_fee'])}\n"
-            f"   ✅ Profit Bersih: <b>{calculator.format_price(calc['actual_profit'])}</b>\n\n"
-        )
+    for model, prices in sorted(model_prices.items()):
+        reply += f"<b>{escape(model.removeprefix(prefix))}</b>"
+        for cost in sorted(prices, key=calculator.parse_price):
+            colors = prices[cost]
+            if len(prices) > 1:
+                variants = []
+                for color, sizes in sorted(colors.items()):
+                    labels = ", ".join(_format_size_label(s) for s in _ordered_sizes(sizes) if s != "-")
+                    variants.append(f"{color if color != '-' else ''} {labels}".strip())
+                reply = reply.rstrip() + "\n" + escape(" · ".join(variants))
+            sold_out = all(
+                stock.strip().casefold() in ("habis", "sold")
+                for sizes in colors.values() for stock in sizes.values()
+            )
+            calc = calculator.calculate_price(cost, profit_val, profit_type, user_fee, biaya)
+            if not calc:
+                reply += " · Harga modal belum tersedia\n"
+                continue
+            reply += (
+                f" · <b>{calculator.format_price(calc['harga_jual'])}</b>{' · ❌ Habis' if sold_out else ''}\n"
+                f"Modal {escape(cost)} + {calculator.format_price(biaya)} = {calculator.format_price(calc['modal'])}\n"
+                f"Admin {calculator.format_price(calc['admin_fee'])} · Laba bersih <b>{calculator.format_price(calc['actual_profit'])}</b>\n"
+            )
+        reply += "\n"
 
-    if len(variant_prices) == 1:
-        harga_str = list(variant_prices.keys())[0]
+    costs = {cost for _, cost in groups}
+    harga_str = next(iter(costs)) if len(costs) == 1 else ""
+    if calculator.parse_price(harga_str):
         reply += "🏪 <b>PERBANDINGAN MARKETPLACE:</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
         for mp_key in ['shopee', 'tokopedia', 'tiktok', 'lazada']:
             mp_info = calculator.MARKETPLACES[mp_key]

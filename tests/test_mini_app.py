@@ -568,6 +568,42 @@ class MiniAppTests(unittest.TestCase):
             self.assertIn("1 pengguna ditemukan", sent.call_args.args[1])
             self.assertEqual(sent.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data, "adm:user:524")
 
+    def test_price_button_returns_each_model_even_with_shared_costs_and_sold_out_stock(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        data = {
+            f"(Family) Nirmala {model} {color} SIZE Size {size}": {
+                "harga": cost, "stock": "Habis" if model == "Sis" else "Aman", "color": color,
+            }
+            for model, cost in (("Bro", "Rp 95.000"), ("Dad", "Rp 120.000"),
+                                ("Sis", "Rp 95.000"), ("Mom", "Rp 160.000"))
+            for color in ("Black", "Warm Latte") for size in ("M", "L")
+        }
+        account = {"role": "admin", "marketplace": "tokopedia", "admin_fee": 5,
+                   "markup_type": "nominal", "markup_value": 10000}
+        with (
+            patch.object(database, "load_snapshot", return_value=data),
+            patch.object(database, "get_user_settings", return_value=account),
+            patch.object(config, "BIAYA_TAMBAHAN", 0),
+            patch.object(bot, "reply_to") as reply,
+            patch.object(bot, "send_message") as send,
+            patch.object(bot, "answer_callback_query"),
+        ):
+            bot.process_new_messages([telegram_message("nirmala")])
+            text = reply.call_args.args[1]
+            self.assertIn("❌ Habis\n━━━━━━━━━━━━━━━━━━━━━\n<b>Nirmala Bro</b>", text)
+            button = reply.call_args.kwargs["reply_markup"].keyboard[0][0]
+            bot.process_new_callback_query([telegram_callback(button.callback_data)])
+            result = send.call_args.args[1]
+            self.assertIn("4 model", result)
+            self.assertIn("Tokopedia", result)
+            for name, price in (("Bro", "110.600"), ("Dad", "136.900"), ("Mom", "179.000"), ("Sis", "110.600")):
+                self.assertEqual(result.count(f"<b>Nirmala {name}</b> · <b>Rp {price}</b>"), 1)
+            self.assertIn("Rp 110.600</b> · ❌ Habis", result)
+            self.assertNotIn("Warm Latte", result)
+            self.assertNotIn("Black", result)
+
     def test_search_only_offers_calculator_and_old_filter_callbacks_still_work(self):
         bot = TeleBot("123:offline-test", threaded=False)
         commands = mini_app.commands
