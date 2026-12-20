@@ -1,0 +1,34 @@
+name: Ventedaily health check
+
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ventedaily-health.yml
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check Render and Telegram
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if response=$(curl --fail --silent --show-error --connect-timeout 10 --max-time 60 \
+                https://ventedaily-monitor.onrender.com/healthz); then
+              if jq -e '.web == "ok" and .telegram.status == "ready"' <<< "$response" >/dev/null; then
+                echo "Render and Telegram are ready."
+                exit 0
+              fi
+              jq '{web, telegram}' <<< "$response" || true
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
+          done
+          echo "::error::Ventedaily failed its health check after three attempts."
+          exit 1
