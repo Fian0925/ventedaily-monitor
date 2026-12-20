@@ -265,7 +265,7 @@ def _group_products_by_variant(products):
 def is_defect_variant(name, status=""):
     return bool(
         re.search(r"\[\s*defect\s*\]|\(\s*defect\s*\)", name or "", re.IGNORECASE)
-        or re.match(r"^\s*defect\b", name or "", re.IGNORECASE)
+        or re.match(r"^[\s(\[]*defect\b", name or "", re.IGNORECASE)
         or re.match(r"^[\s(\[]*defect\b", status or "", re.IGNORECASE)
     )
 
@@ -422,39 +422,25 @@ def _matching_products(data, query):
     return matches
 
 
-def _search_filters(kb, query, groups):
-    # Offer refinements only for a small set of related models and colors.
-    models = sorted({re.sub(r"^\([^)]+\)\s*", "", name) for name, _ in groups})
-    colors = sorted({color for row in groups.values() for color in row if color != "-"})
-    for options in (models, colors):
-        if not 2 <= len(options) <= 6:
-            continue
-        buttons = []
-        for option in options:
-            extra = [word for word in option.split() if word.casefold() not in query.split()]
-            if not extra:
-                continue
-            label = " ".join(extra)
-            value = f"qstock:{query} {label.casefold()}"
-            if len(value.encode()) <= 64:
-                buttons.append(types.InlineKeyboardButton(label, callback_data=value))
-        if buttons:
-            width = 4 if len(buttons) == 4 and all(len(b.text) <= 6 for b in buttons) else 2
-            kb.add(*buttons, row_width=width)
-
-
-def _available_sizes(sizes):
+def _stock_sizes(sizes):
+    """Keep the size order stable regardless of availability."""
     parts = []
-    for status, icon in (("aman", "✅"), ("ready", "⚠️")):
-        labels = [escape(_format_size_label(size)) for size in _ordered_sizes(sizes)
-                  if sizes[size].casefold() == status]
-        if labels:
-            parts.append(icon + (" " + " · ".join(labels) if labels != ["-"] else ""))
-    return "   ".join(parts)
+    for size in _ordered_sizes(sizes):
+        label = escape(_format_size_label(size)) if size != "-" else "Stok"
+        status = sizes[size].strip().casefold()
+        if status == "aman":
+            parts.append(f"{label}✅")
+        elif status == "ready":
+            parts.append(f"{label}⚠️")
+        elif status in ("habis", "sold"):
+            parts.append(f"<s>{label}</s>❌")
+        else:
+            parts.append(f"{label} ({escape(sizes[size]) or '—'})")
+    return " ".join(parts)
 
 
 def _run_search(bot, chat_id, query, reply_to=None):
-    """Jalankan pencarian produk dan tampilkan tombol cepat Katalog & Hitung Harga."""
+    """Tampilkan semua ukuran yang cocok dan pintasan hitung harga jual."""
     query = " ".join(query.casefold().split())
     if not query:
         msg = "🔍 Ketik langsung <b>nama produk</b> yang ingin dicari.\nContoh <code>nirmala latte</code>, <code>nirmala dad</code> atau <code>nirmala dad latte XL</code>."
@@ -485,39 +471,30 @@ def _run_search(bot, chat_id, query, reply_to=None):
             bot.send_message(chat_id, msg, parse_mode="HTML")
         return
 
-    ready = [(k, v) for k, v in results if v.get('stock', '').lower() in ['aman', 'ready']]
-    if not ready:
-        msg = f"😔 Produk <b>\"{escape(query)}\"</b> ditemukan ({len(results)} varian), tetapi saat ini semuanya sedang <b>HABIS</b>."
-        if reply_to:
-            bot.reply_to(reply_to, msg, parse_mode="HTML")
-        else:
-            bot.send_message(chat_id, msg, parse_mode="HTML")
-        return
-
-    groups = _group_products_by_variant(ready)
+    groups = _group_products_by_variant(results)
+    available = sum(item["stock"].strip().casefold() in ("aman", "ready") for _, item in results)
     first_name, _ = next(iter(groups))
     category = re.match(r"^\(([^)]+)\)\s+", first_name)
     prefix = category[0] if category and all(name.startswith(category[0]) for name, _ in groups) else ""
-    summary = f"{len(ready)} varian tersedia"
+    summary = f"{available}/{len(results)} varian tersedia"
     if prefix:
         summary = f"{category[1]} · {summary}"
     lines = [
         f'🔍 <b>Hasil Pencarian “{escape(query)}”</b>',
         escape(summary),
-        '✅ Aman   ⚠️ Ready (maks. 1 pcs)',
+        '✅ Aman   ⚠️ Ready (maks. 1)   ❌ Habis',
     ]
     for variant_base, harga in sorted(groups):
         lines.append(f"\n<b>{escape(variant_base.removeprefix(prefix))}</b>  ·  {escape(harga)}")
-        for color, sizes in sorted(groups[variant_base, harga].items()):
-            label = f"{escape(color)}   " if color != "-" else ""
-            lines.append(label + _available_sizes(sizes))
+        colors = groups[variant_base, harga]
+        width = max(map(len, colors))
+        for color, sizes in sorted(colors.items()):
+            # Telegram supports strikethrough outside monospace spans only.
+            label = f"<code>{escape(color.ljust(width))} :</code> " if color != "-" else ""
+            lines.append(label + _stock_sizes(sizes))
     reply = "\n".join(lines)
-    kb = types.InlineKeyboardMarkup(row_width=2)
-    _search_filters(kb, query, groups)
-    kb.add(
-        types.InlineKeyboardButton("📋 Buat Teks Katalog", callback_data=_safe_cb("qkatalog", query)),
-        types.InlineKeyboardButton("🧮 Hitung Harga Jual", callback_data=_safe_cb("qhitung", query)),
-    )
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🧮 Hitung Harga Jual", callback_data=_safe_cb("qhitung", query)))
 
     _send_long_message(bot, chat_id, reply, reply_to=reply_to, reply_markup=kb)
 

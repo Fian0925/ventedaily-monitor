@@ -167,9 +167,11 @@ class CommandRegressionTests(unittest.TestCase):
             self.assertIn("Nirmala Dad</b>", text)
             self.assertIn("Nirmala Bro</b>", text)
             self.assertNotIn("Black", text)
-            self.assertNotIn("Sis", text)
+            self.assertIn("Nirmala Sis", text)
             self.assertNotIn("Defect", text)
-            self.assertIn("Latte   ⚠️ L", text)
+            self.assertIn("3/4 varian tersedia", text)
+            self.assertIn("<code>Latte :</code> L⚠️", text)
+            self.assertIn("<code>Latte :</code> <s>L</s>❌", text)
             for command in (commands._run_search, commands._run_katalog, commands._run_hitung):
                 with self.subTest(command=command.__name__):
                     bot = Mock()
@@ -186,7 +188,34 @@ class CommandRegressionTests(unittest.TestCase):
             self.assertNotIn("color", database.load_catalog_snapshot()[name])
             bot = Mock()
             commands._run_search(bot, 42, "nirmala latte")
-            self.assertIn("Warm Latte   ⚠️ L", bot.send_message.call_args.args[1])
+            self.assertIn("<code>Warm Latte :</code> L⚠️", bot.send_message.call_args.args[1])
+
+    def test_stock_search_aligns_colors_and_orders_mixed_sizes_even_when_sold_out(self):
+        stock = {
+            f"(Family) Nirmala Dad {color} SIZE Size {size}": {"stock": status, "harga": "Rp 120.000"}
+            for color, sizes in {
+                "Black": {"XL": "Aman", "M": "Ready", "L": "Habis"},
+                "Espresso": {"L": "Ready", "XL": "Habis", "M": "Aman"},
+                "Latte": {"L": "Habis", "M": "Habis", "XL": "Habis"},
+            }.items() for size, status in sizes.items()
+        }
+        stock["(Defect Sale) Nirmala Dad Red SIZE Size S"] = {"stock": "Habis", "harga": "Rp 30.000"}
+        with patch.object(database, "load_snapshot", return_value=stock):
+            bot = Mock()
+            commands._run_search(bot, 42, "nirmala dad")
+            text = bot.send_message.call_args.args[1]
+            self.assertIn("4/9 varian tersedia", text)
+            self.assertNotIn("Defect", text)
+            self.assertIn("<code>Black    :</code> M⚠️ <s>L</s>❌ XL✅", text)
+            self.assertIn("<code>Espresso :</code> M✅ L⚠️ <s>XL</s>❌", text)
+            self.assertIn("<code>Latte    :</code> <s>M</s>❌ <s>L</s>❌ <s>XL</s>❌", text)
+            commands._run_search(bot, 42, "nirmala latte")
+            text = bot.send_message.call_args.args[1]
+            self.assertIn("0/3 varian tersedia", text)
+            self.assertIn("<s>M</s>❌ <s>L</s>❌ <s>XL</s>❌", text)
+            self.assertEqual(bot.send_message.call_args.kwargs["parse_mode"], "HTML")
+            self.assertEqual(bot.send_message.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data,
+                             "qhitung:nirmala latte")
 
     def test_search_and_catalog_keep_each_variants_price(self):
         stock = {

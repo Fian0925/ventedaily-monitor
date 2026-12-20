@@ -568,7 +568,7 @@ class MiniAppTests(unittest.TestCase):
             self.assertIn("1 pengguna ditemukan", sent.call_args.args[1])
             self.assertEqual(sent.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data, "adm:user:524")
 
-    def test_quick_stock_buttons_narrow_by_model_then_color(self):
+    def test_search_only_offers_calculator_and_old_filter_callbacks_still_work(self):
         bot = TeleBot("123:offline-test", threaded=False)
         commands = mini_app.commands
         commands.register_handlers(bot)
@@ -583,22 +583,24 @@ class MiniAppTests(unittest.TestCase):
         ):
             bot.process_new_messages([telegram_message("Nirmala")])
             buttons = [b for row in reply.call_args.kwargs["reply_markup"].keyboard for b in row]
-            self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in buttons))
-            dad = next(b for b in buttons if b.text == "Dad")
-            bot.process_new_callback_query([telegram_callback(dad.callback_data)])
+            self.assertEqual([b.callback_data for b in buttons], ["qhitung:nirmala"])
+            self.assertEqual(buttons[0].text, "🧮 Hitung Harga Jual")
+            bot.process_new_callback_query([telegram_callback("qstock:nirmala dad")])
             self.assertIn("Nirmala Dad", send.call_args.args[1])
             self.assertNotIn("Bro", send.call_args.args[1])
             buttons = [b for row in send.call_args.kwargs["reply_markup"].keyboard for b in row]
-            latte = next(b for b in buttons if b.text == "Latte")
-            bot.process_new_callback_query([telegram_callback(latte.callback_data)])
+            self.assertEqual([b.callback_data for b in buttons], ["qhitung:nirmala dad"])
+            bot.process_new_callback_query([telegram_callback("qstock:nirmala dad latte")])
             self.assertIn("Latte", send.call_args.args[1])
             self.assertNotIn("Black", send.call_args.args[1])
             buttons = [b for row in send.call_args.kwargs["reply_markup"].keyboard for b in row]
-            self.assertEqual([b.callback_data for b in buttons],
-                             ["qkatalog:nirmala dad latte", "qhitung:nirmala dad latte"])
+            self.assertEqual([b.callback_data for b in buttons], ["qhitung:nirmala dad latte"])
+            with patch.object(commands, "_run_hitung") as calculate:
+                bot.process_new_callback_query([telegram_callback(buttons[0].callback_data)])
+                calculate.assert_called_once_with(bot, 42, "nirmala dad latte")
             settings.return_value = {"role": "user", "plan_type": "suspended"}
             load.reset_mock()
-            bot.process_new_callback_query([telegram_callback(latte.callback_data)])
+            bot.process_new_callback_query([telegram_callback("qstock:nirmala dad latte")])
             load.assert_not_called()
 
     def test_admin_profiles_are_private_paginated_and_handle_missing_usernames(self):
