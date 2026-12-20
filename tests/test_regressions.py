@@ -279,12 +279,52 @@ class CommandRegressionTests(unittest.TestCase):
             commands._run_hitung(bot, 42, "nirmala dad 10%")
             result = bot.send_message.call_args.args[1]
             self.assertEqual(result.count("<b>Nirmala Dad</b>"), 1)
-            self.assertIn("Latte M · <b>Rp 110.000</b>", result)
-            self.assertIn("Latte XL · <b>Rp 132.000</b>", result)
+            self.assertIn("Latte M\n🏷️ <b>HARGA JUAL  Rp 110.000</b>", result)
+            self.assertIn("Latte XL\n🏷️ <b>HARGA JUAL  Rp 132.000</b>", result)
             self.assertNotIn("Nirmala Bro", result)
-            self.assertNotIn("PERBANDINGAN MARKETPLACE", result)
+            self.assertNotIn("Perbandingan marketplace", result)
             commands._run_hitung(bot, 42, "nirmala dad XL 10%")
-            self.assertIn("PERBANDINGAN MARKETPLACE", bot.send_message.call_args.args[1])
+            self.assertIn("Perbandingan marketplace", bot.send_message.call_args.args[1])
+
+    def test_color_suggestions_distinguish_missing_from_sold_out(self):
+        stock = {
+            "(Family) Sasmita Bro Baby Blue SIZE Size L": {"stock": "Ready", "harga": "Rp 100.000"},
+            "(Family) Sasmita Bro Cool Mint SIZE Size L": {"stock": "Habis", "harga": "Rp 100.000"},
+            "(Family) Sasmita Dad Purple SIZE Size M": {"stock": "Aman", "harga": "Rp 120.000"},
+            "(Family) Sasmita Mom Denim SIZE Size L": {"stock": "Habis", "harga": "Rp 110.000"},
+            "(Family) Nirmala Dad Latte SIZE Size L": {"stock": "Ready", "harga": "Rp 120.000"},
+        }
+        with patch.object(database, "load_snapshot", return_value=stock):
+            bot = Mock()
+            commands._run_search(bot, 42, "sasmita latte yang ready apa saja")
+            text = bot.send_message.call_args.args[1]
+            self.assertIn("tidak ditemukan di katalog", text)
+            self.assertIn("Baby Blue · Purple", text)
+            self.assertNotIn("Denim", text)
+            commands._run_search(bot, 42, "Sasmita Bro Cool Mint yg masih tersedia?")
+            text = bot.send_message.call_args.args[1]
+            self.assertIn("sedang habis", text)
+            self.assertIn("Baby Blue", text)
+            self.assertNotIn("Purple", text)
+            commands._run_search(bot, 42, "baby blue sasmita l ready")
+            self.assertIn("Baby Blue :</code> L⚠️", bot.send_message.call_args.args[1])
+
+    def test_long_prices_keep_each_detail_quote_whole(self):
+        stock = {f"(Family) Koleksi Model{i} Latte SIZE M": {"harga": "Rp 95.000", "stock": "Aman"}
+                 for i in range(40)}
+        with (
+            patch.object(database, "load_snapshot", return_value=stock),
+            patch.object(database, "get_user_settings", return_value={}),
+        ):
+            bot = Mock()
+            commands._run_hitung(bot, 42, "koleksi")
+            messages = [call.args[1] for call in bot.send_message.call_args_list]
+            self.assertGreater(len(messages), 1)
+            self.assertEqual(sum(m.count("🏷️") for m in messages), 40)
+            for msg in messages:
+                self.assertLessEqual(len(msg), 4000)
+                self.assertEqual(msg.count("<blockquote>"), msg.count("</blockquote>"))
+                self.assertEqual(msg.count("🏷️"), msg.count("</blockquote>"))
 
     def test_hitung_accepts_each_rupiah_format(self):
         stock = {"Produk SIZE L": {"stock": "Aman", "harga": "Rp 100.000"}}

@@ -145,15 +145,17 @@ def _send_long_message(bot, chat_id, text, reply_to=None, parse_mode="HTML", rep
             bot.send_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
         return
 
-    lines = text.split('\n')
+    # Keep each price and its multiline Telegram quotation in one message.
+    separator = '\n\n' if '<blockquote>' in text else '\n'
+    lines = text.split(separator)
     chunks = []
     chunk = ""
     for line in lines:
-        if len(chunk) + len(line) + 1 > MAX_LEN:
+        if chunk and len(chunk) + len(line) + len(separator) > MAX_LEN:
             chunks.append(chunk)
-            chunk = line + '\n'
+            chunk = line
         else:
-            chunk += line + '\n'
+            chunk = chunk + separator + line if chunk else line
     if chunk.strip():
         chunks.append(chunk)
 
@@ -413,6 +415,22 @@ def _activate_trial_for_user(bot, chat_id, reply_to=None):
         bot.send_message(chat_id, welcome_trial, parse_mode="HTML", reply_markup=get_main_keyboard(True))
 
 
+def _stock_query(query):
+    words = re.findall(r"[^\W_]+", query.casefold())
+    available_only = any(word in {"ready", "tersedia"} for word in words)
+    ignored = {"warna", "warnanya", "ukuran", "ukurannya", "apa", "saja", "aja", "yang", "yg"}
+    if available_only:
+        ignored.update({"ready", "tersedia", "masih", "ada", "stok", "stoknya", "dong", "ya", "kak"})
+    terms = [word for word in words if word not in ignored]
+    if len(terms) > 1 and terms[0] == "produk":
+        terms = terms[1:]
+    return " ".join(terms), available_only
+
+
+def _in_stock(item):
+    return item.get("stock", "").strip().casefold() in ("aman", "ready")
+
+
 def _matching_products(data, query):
     """Match each word independently, but never match size L against XL."""
     terms = re.findall(r"[^\W_]+", query.casefold())
@@ -424,10 +442,28 @@ def _matching_products(data, query):
         if is_defect_variant(name, item.get("stock")):
             continue
         _, size = split_product_size(name)
-        text = name.casefold()
+        text = f"{name} {item.get('color') or ''}".casefold()
         if all((term == size.casefold() if term in sizes else term in text) for term in terms):
             matches.append((name, item))
     return matches
+
+
+def _color_hint(data, query):
+    # Retain the product, model and size when suggesting other colors.
+    colors = set(PRODUCT_COLORS)
+    colors.update(item["color"] for item in data.values() if item.get("color"))
+    for color in sorted(colors, key=len, reverse=True):
+        pattern = rf"\b{re.escape(color.casefold())}\b"
+        other_terms = re.sub(pattern, " ", query, count=1)
+        if other_terms == query or not other_terms.strip():
+            continue
+        candidates = _matching_products(data, other_terms)
+        available = _group_products_by_variant((k, v) for k, v in candidates if _in_stock(v))
+        choices = sorted({c for row in available.values() for c in row if c != "-"})
+        if choices:
+            label = escape(" ".join(other_terms.split()))
+            return f"\nWarna yang tersedia untuk <b>{label}</b>\n{escape(' · '.join(choices))}"
+    return ""
 
 
 def _stock_sizes(sizes):
@@ -449,9 +485,9 @@ def _stock_sizes(sizes):
 
 def _run_search(bot, chat_id, query, reply_to=None):
     """Tampilkan semua ukuran yang cocok dan pintasan hitung harga jual."""
-    query = " ".join(query.casefold().split())
+    query, available_only = _stock_query(query)
     if not query:
-        msg = "🔍 Ketik langsung <b>nama produk</b> yang ingin dicari.\nContoh <code>nirmala latte</code>, <code>nirmala dad</code> atau <code>nirmala dad latte XL</code>."
+        msg = "🔍 Ketik nama produk dan warna, misalnya <code>nirmala latte</code>.\nUntuk stok tersedia saja, ketik <code>nirmala latte yang ready apa saja</code>."
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
         else:
@@ -467,12 +503,14 @@ def _run_search(bot, chat_id, query, reply_to=None):
             bot.send_message(chat_id, msg)
         return
 
-    results = _matching_products(data, query)
+    matches = _matching_products(data, query)
+    results = [(k, v) for k, v in matches if _in_stock(v)] if available_only else matches
     if not results:
-        msg = (
-            f"😔 Tidak menemukan produk dengan kata kunci <b>\"{escape(query)}\"</b>.\n"
-            "💡 Coba kurangi kata kunci, warna, atau ukuran."
-        )
+        if matches:
+            msg = f"❌ Semua varian <b>“{escape(query)}”</b> sedang habis."
+        else:
+            msg = f"🔍 <b>“{escape(query)}”</b> tidak ditemukan di katalog."
+        msg += _color_hint(data, query) or "\nCoba kurangi kata kunci, warna, atau ukuran."
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
         else:
@@ -480,15 +518,15 @@ def _run_search(bot, chat_id, query, reply_to=None):
         return
 
     groups = _group_products_by_variant(results)
-    available = sum(item["stock"].strip().casefold() in ("aman", "ready") for _, item in results)
+    available = sum(_in_stock(item) for _, item in results)
     prefix = _common_category_prefix(groups)
-    summary = f"{available}/{len(results)} varian tersedia"
+    summary = f"{available}/{len(matches)} varian tersedia"
     if prefix:
         summary = f"{prefix.strip()[1:-1]} · {summary}"
     lines = [
         f'🔍 <b>Hasil Pencarian “{escape(query)}”</b>',
         escape(summary),
-        '✅ Aman   ⚠️ Ready (maks. 1)   ❌ Habis',
+        '✅ Aman   ⚠️ Ready (maks. 1)' + ('' if available_only else '   ❌ Habis'),
         '━━━━━━━━━━━━━━━━━━━━━',
     ]
     for variant_base, harga in sorted(groups):
@@ -502,7 +540,8 @@ def _run_search(bot, chat_id, query, reply_to=None):
         lines.append("")
     reply = "\n".join(lines).rstrip()
     kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("🧮 Hitung Harga Jual", callback_data=_safe_cb("qhitung", query)))
+    price_query = f"ready {query}" if available_only else query
+    kb.add(types.InlineKeyboardButton("🧮 Hitung Harga Jual", callback_data=_safe_cb("qhitung", price_query)))
 
     _send_long_message(bot, chat_id, reply, reply_to=reply_to, reply_markup=kb)
 
@@ -523,8 +562,9 @@ def _run_katalog(bot, chat_id, query, reply_to=None):
         bot.send_message(chat_id, "⚠️ Data produk belum tersedia.")
         return
 
+    query, _ = _stock_query(query)
     results = _matching_products(data, query)
-    ready = [(k, v) for k, v in results if v.get('stock', '').lower() in ['aman', 'ready']]
+    ready = [(k, v) for k, v in results if _in_stock(v)]
 
     if not ready:
         msg = f"📭 Tidak ada produk <b>\"{escape(query)}\"</b> yang ready saat ini."
@@ -652,13 +692,17 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
             profit_str = last_arg
             query = " ".join(tokens[:-1]).lower()
 
+    query, available_only = _stock_query(query)
     if not query:
         bot.send_message(chat_id, "⚠️ Masukkan nama produk. Contoh: <code>/hitung sasmita 20%</code>", parse_mode="HTML")
         return
 
     results = _matching_products(data, query)
+    if available_only:
+        results = [(k, v) for k, v in results if _in_stock(v)]
     if not results:
-        msg = f"❌ Produk <b>\"{escape(query)}\"</b> tidak ditemukan."
+        msg = (f"❌ Tidak ada stok tersedia untuk <b>“{escape(query)}”</b>." if available_only
+               else f"❌ Produk <b>“{escape(query)}”</b> tidak ditemukan.")
         if reply_to:
             bot.reply_to(reply_to, msg, parse_mode="HTML")
         else:
@@ -690,15 +734,14 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
         model_prices[model][cost] = colors
 
     reply = (
-        f"🧮 <b>Harga Jual “{escape(query)}”</b> · {len(model_prices)} model\n"
+        f"🧮 <b>“{escape(query)}”</b> · {len(model_prices)} model{' · Stok tersedia' if available_only else ''}\n"
         f"🏪 {mp_name} · Admin {user_fee:g}%\n"
         f"🎯 Target Profit: <b>{profit_label}</b>{' <i>(Simulasi)</i>' if used_simulation else ''}\n"
-        f"📦 Biaya tambahan {calculator.format_price(biaya)}/pcs\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
     )
 
     for model, prices in sorted(model_prices.items()):
-        reply += f"<b>{escape(model.removeprefix(prefix))}</b>"
+        reply += f"<b>{escape(model.removeprefix(prefix))}</b>\n"
         for cost in sorted(prices, key=calculator.parse_price):
             colors = prices[cost]
             if len(prices) > 1:
@@ -706,26 +749,29 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
                 for color, sizes in sorted(colors.items()):
                     labels = ", ".join(_format_size_label(s) for s in _ordered_sizes(sizes) if s != "-")
                     variants.append(f"{color if color != '-' else ''} {labels}".strip())
-                reply = reply.rstrip() + "\n" + escape(" · ".join(variants))
+                reply += escape(" · ".join(variants)) + "\n"
             sold_out = all(
                 stock.strip().casefold() in ("habis", "sold")
                 for sizes in colors.values() for stock in sizes.values()
             )
             calc = calculator.calculate_price(cost, profit_val, profit_type, user_fee, biaya)
             if not calc:
-                reply += " · Harga modal belum tersedia\n"
+                reply += "Harga modal belum tersedia\n\n"
                 continue
             reply += (
-                f" · <b>{calculator.format_price(calc['harga_jual'])}</b>{' · ❌ Habis' if sold_out else ''}\n"
-                f"Modal {escape(cost)} + {calculator.format_price(biaya)} = {calculator.format_price(calc['modal'])}\n"
-                f"Admin {calculator.format_price(calc['admin_fee'])} · Laba bersih <b>{calculator.format_price(calc['actual_profit'])}</b>\n"
+                f"🏷️ <b>HARGA JUAL  {calculator.format_price(calc['harga_jual'])}</b>{' · ❌ Habis' if sold_out else ''}\n"
+                "<blockquote><i>Rincian per item</i>\n"
+                f"Harga produk  {calculator.format_price(calc['modal_vente'])}\n"
+                f"Biaya tambahan  {calculator.format_price(biaya)}\n"
+                f"Total modal  {calculator.format_price(calc['modal'])}\n"
+                f"Potongan {mp_name}  {calculator.format_price(calc['admin_fee'])}\n"
+                f"Laba bersih  {calculator.format_price(calc['actual_profit'])}</blockquote>\n\n"
             )
-        reply += "\n"
 
     costs = {cost for _, cost in groups}
     harga_str = next(iter(costs)) if len(costs) == 1 else ""
     if calculator.parse_price(harga_str):
-        reply += "🏪 <b>PERBANDINGAN MARKETPLACE:</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
+        reply += "━━━━━━━━━━━━━━━━━━━━━\n🏪 <b>Perbandingan marketplace</b>\n"
         for mp_key in ['shopee', 'tokopedia', 'tiktok', 'lazada']:
             mp_info = calculator.MARKETPLACES[mp_key]
             fee = user_fee if mp_key == default_mp else mp_info['fee']
@@ -736,7 +782,7 @@ def _run_hitung(bot, chat_id, raw_args_text, reply_to=None):
             icon = '🟠' if mp_key == 'shopee' else '🟢' if mp_key == 'tokopedia' else '⚫' if mp_key == 'tiktok' else '🔵'
             reply += (
                 f"{icon} {mp_info['name']} ({fee}%){marker}\n"
-                f"   Jual: <b>{calculator.format_price(comp['harga_jual'])}</b> | Untung: {calculator.format_price(comp['actual_profit'])}\n"
+                f"   Jual {calculator.format_price(comp['harga_jual'])} · Laba {calculator.format_price(comp['actual_profit'])}\n"
             )
 
     if used_simulation:
@@ -2400,7 +2446,8 @@ def register_handlers(bot):
                 message,
                 "🔍 <b>Pencarian Cepat</b>\n\n"
                 "Langsung ketik <b>nama produk</b> yang ingin kamu cari di bawah (tidak perlu ketik /cari).\n"
-                "Contoh <code>nirmala latte</code>, <code>nirmala dad</code> atau <code>nirmala dad latte XL</code>.",
+                "Contoh <code>nirmala latte</code> atau <code>nirmala dad latte XL</code>.\n"
+                "Ketik <code>nirmala latte yang ready apa saja</code> untuk melihat stok Aman dan Ready saja.",
                 parse_mode="HTML"
             )
         elif txt == BTN_BARU:

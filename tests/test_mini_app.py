@@ -599,10 +599,47 @@ class MiniAppTests(unittest.TestCase):
             self.assertIn("4 model", result)
             self.assertIn("Tokopedia", result)
             for name, price in (("Bro", "110.600"), ("Dad", "136.900"), ("Mom", "179.000"), ("Sis", "110.600")):
-                self.assertEqual(result.count(f"<b>Nirmala {name}</b> · <b>Rp {price}</b>"), 1)
+                self.assertEqual(result.count(f"<b>Nirmala {name}</b>\n🏷️ <b>HARGA JUAL  Rp {price}</b>"), 1)
+            self.assertEqual(result.count("<blockquote><i>Rincian per item</i>"), 4)
+            self.assertIn("Harga produk  Rp 95.000\nBiaya tambahan  Rp 0\nTotal modal  Rp 95.000", result)
+            self.assertIn("Potongan Tokopedia  Rp 5.530\nLaba bersih  Rp 10.070</blockquote>", result)
             self.assertIn("Rp 110.600</b> · ❌ Habis", result)
             self.assertNotIn("Warm Latte", result)
             self.assertNotIn("Black", result)
+
+    def test_ready_question_and_price_button_use_same_product_color_and_availability(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        mini_app.commands.register_handlers(bot)
+        data = {
+            "(Family) Nirmala Bro Latte SIZE Size S": {"stock": "Aman", "harga": "Rp 95.000"},
+            "(Family) Nirmala Bro Latte SIZE Size M": {"stock": "Habis", "harga": "Rp 95.000"},
+            "(Family) Nirmala Dad Latte SIZE Size L": {"stock": "Ready", "harga": "Rp 120.000"},
+            "(Family) Nirmala Mom Latte SIZE Size L": {"stock": "Habis", "harga": "Rp 160.000"},
+            "(Family) Nirmala Sis Black SIZE Size XL": {"stock": "Aman", "harga": "Rp 135.000"},
+            "(Family) Viora Bro Latte SIZE Size S": {"stock": "Ready", "harga": "Rp 150.000"},
+        }
+        with (
+            patch.object(database, "load_snapshot", return_value=data),
+            patch.object(database, "get_user_settings", return_value={"role": "admin"}),
+            patch.object(bot, "reply_to") as reply,
+            patch.object(bot, "send_message") as send,
+            patch.object(bot, "answer_callback_query"),
+        ):
+            bot.process_new_messages([telegram_message("Produk NIRMALA warna latte yang ready apa saja?")])
+            result = reply.call_args.args[1]
+            self.assertIn("2/4 varian tersedia", result)
+            self.assertIn("S✅", result)
+            self.assertIn("L⚠️", result)
+            self.assertNotIn("❌", result)
+            button = reply.call_args.kwargs["reply_markup"].keyboard[0][0]
+            bot.process_new_callback_query([telegram_callback(button.callback_data)])
+            prices = send.call_args.args[1]
+            self.assertIn("2 model", prices)
+            for text in (result, prices):
+                self.assertIn("Nirmala Bro", text)
+                self.assertIn("Nirmala Dad", text)
+                for excluded in ("Nirmala Mom", "Nirmala Sis", "Viora"):
+                    self.assertNotIn(excluded, text)
 
     def test_search_only_offers_calculator_and_old_filter_callbacks_still_work(self):
         bot = TeleBot("123:offline-test", threaded=False)
