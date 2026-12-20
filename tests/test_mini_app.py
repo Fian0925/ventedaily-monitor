@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 
 import requests
 from flask import Flask
-from telebot import TeleBot, types
+from telebot import TeleBot, apihelper, types
 
 import config
 import database
@@ -490,6 +490,59 @@ class MiniAppTests(unittest.TestCase):
             self.assertIn("Paket sudah berubah", reply.call_args.args[1])
             self.assertEqual(plan["price"], 45000)
 
+    def test_admin_profiles_are_private_paginated_and_handle_missing_usernames(self):
+        bot = TeleBot("123:offline-test", threaded=False)
+        commands = mini_app.commands
+        commands.register_handlers(bot)
+        users = [{"chat_id": str(i)} for i in range(500, 509)]
+
+        def get_chat(uid):
+            if uid == 501:
+                raise requests.ReadTimeout()
+            return types.Chat.de_json({
+                "id": uid, "type": "private", "first_name": "Dini", "last_name": "Ayu",
+                "has_private_forwards": uid == 502,
+            })
+
+        with (
+            patch.object(database, "get_all_users", return_value=users) as get_users,
+            patch.object(database, "get_user_settings", return_value={"role": "user"}) as settings,
+            patch.object(bot, "get_chat", side_effect=get_chat) as lookup,
+            patch.object(bot, "reply_to") as reply,
+            patch.object(bot, "answer_callback_query"),
+        ):
+            bot.process_new_messages([telegram_message("/users"), telegram_message("/check 500")])
+            bot.process_new_callback_query([telegram_callback("adm:user:500")])
+            settings.return_value = {"role": "admin"}
+            bot.process_new_messages([telegram_message("/users", "group"), telegram_message("/check 500", "group")])
+            get_users.assert_not_called()
+            lookup.assert_not_called()
+
+            bot.process_new_messages([telegram_message("/users")])
+            rows = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"]
+            self.assertIn("Dini Ayu", rows[0][0]["text"])
+            self.assertIn("501", rows[1][0]["text"])
+            self.assertEqual({call.args[0] for call in lookup.call_args_list}, set(range(500, 508)))
+            bot.process_new_callback_query([telegram_callback(rows[-1][0]["callback_data"])])
+            self.assertIn("Halaman 2/2", reply.call_args.args[1])
+            self.assertEqual(lookup.call_args.args[0], 508)
+            bot.process_new_messages([telegram_message("/check 500")])
+            self.assertEqual(reply.call_args.kwargs["reply_markup"].keyboard[0][0].url, "tg://user?id=500")
+            for uid in (501, 502):
+                bot.process_new_callback_query([telegram_callback(f"adm:user:{uid}")])
+                rows = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"]
+                self.assertIn("Profil Telegram tidak tersedia", reply.call_args.args[1])
+                self.assertFalse(any("url" in button for row in rows for button in row))
+                self.assertEqual(rows[0][0]["callback_data"], f"adm:add:{uid}")
+
+            rejected = apihelper.ApiTelegramException("sendMessage", None, {
+                "error_code": 400, "description": "Bad Request: BUTTON_USER_PRIVACY_RESTRICTED",
+            })
+            reply.side_effect = [rejected, None]
+            bot.process_new_callback_query([telegram_callback("adm:user:500")])
+            self.assertIn("Profil Telegram tidak tersedia", reply.call_args.args[1])
+            self.assertEqual(reply.call_args.kwargs["reply_markup"].keyboard[0][0].callback_data, "adm:add:500")
+
     def test_user_list_opens_guided_actions_and_cancels_old_confirmations(self):
         bot = TeleBot("123:offline-test", threaded=False)
         commands = mini_app.commands
@@ -498,6 +551,9 @@ class MiniAppTests(unittest.TestCase):
 
         with (
             patch.object(database, "get_all_users", return_value=[customer]),
+            patch.object(bot, "get_chat", return_value=types.Chat.de_json({
+                "id": 500, "type": "private", "first_name": "<Ayu>", "last_name": "& Ani", "username": "ayu_store",
+            })) as lookup,
             patch.object(database, "get_user_settings", side_effect=lambda user_id: {"role": "admin"} if str(user_id) == "42" else customer),
             patch.object(database, "update_subscription", return_value=True) as update,
             patch.object(bot, "reply_to", side_effect=lambda message, *_args, **_kwargs: message) as reply,
@@ -506,9 +562,17 @@ class MiniAppTests(unittest.TestCase):
             patch.object(bot, "send_message"),
         ):
             bot.process_new_messages([telegram_message(commands.BTN_ADMIN_USERS)])
-            user = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]["callback_data"]
-            bot.process_new_callback_query([telegram_callback(user)])
-            buttons = [button["callback_data"] for row in reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"] for button in row]
+            user = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"][0][0]
+            self.assertIn("@ayu_store", user["text"])
+            self.assertEqual(user["callback_data"], "adm:user:500")
+            bot.process_new_callback_query([telegram_callback(user["callback_data"])])
+            lookup.assert_called_once_with(500)
+            self.assertIn("&lt;Ayu&gt; &amp; Ani", reply.call_args.args[1])
+            self.assertIn("@ayu_store", reply.call_args.args[1])
+            rows = reply.call_args.kwargs["reply_markup"].to_dict()["inline_keyboard"]
+            self.assertEqual(rows[0][0]["url"], "https://t.me/ayu_store?profile")
+            self.assertIn("Buka Profil", rows[0][0]["text"])
+            buttons = [button.get("callback_data") for row in rows for button in row]
             self.assertIn("adm:extend:500", buttons)
             bot.process_new_callback_query([telegram_callback("adm:extend:500")])
             bot.process_new_messages([telegram_message("30")])

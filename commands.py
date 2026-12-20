@@ -1,12 +1,14 @@
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from functools import lru_cache
 from html import escape
 from secrets import token_hex
 from threading import Lock
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 import requests
-from telebot import types
+from telebot import apihelper, types
 
 import database
 import calculator
@@ -960,6 +962,30 @@ def register_handlers(bot):
     _broadcast_pending = {}
     admin_drafts = {}
     admin_lock = Lock()
+    profile_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="admin-profile")
+
+    @lru_cache(maxsize=512)
+    def lookup_profile(chat_id, time_bucket):
+        # Only cache the public fields needed for the admin menu.
+        chat = bot.get_chat(int(chat_id))
+        name = " ".join(f"{chat.first_name or ''} {chat.last_name or ''}".split())
+        return chat.username or "", name, bool(chat.has_private_forwards)
+
+    def admin_profiles(chat_ids):
+        # Limit the wait for the whole page, even if Telegram is slow.
+        bucket = int(time.monotonic() // 300)
+        pending = {key: profile_pool.submit(lookup_profile, key, bucket) for key in chat_ids}
+        done, unfinished = wait(pending.values(), timeout=4)
+        for task in unfinished:
+            task.cancel()
+        profiles = {}
+        for key, task in pending.items():
+            if task in done:
+                try:
+                    profiles[key] = task.result()
+                except (apihelper.ApiException, requests.RequestException, ValueError):
+                    continue
+        return profiles
 
     # =====================
     # /start dan /help
@@ -1447,14 +1473,21 @@ def register_handlers(bot):
 
     @bot.message_handler(commands=['check'])
     def handle_check(message, arguments=None, *, show_actions=False):
-        if not _check_admin(bot, message):
+        if message.chat.type != "private" or not _check_admin(bot, message):
             return
         args = message.text.split()[1:] if arguments is None else arguments.split()
-        if not args:
+        if not args or not re.fullmatch(r"[1-9][0-9]{0,19}", args[0]):
             bot.reply_to(message, "⚠️ Format: /check [chat_id]")
             return
         target_id = args[0]
         settings = database.get_user_settings(target_id)
+        profile = admin_profiles([target_id]).get(target_id)
+        username, name, restrict_id_link = profile or ("", "", True)
+        profile_url = None
+        if username:
+            profile_url = f"https://t.me/{username}?profile"
+        elif not restrict_id_link:
+            profile_url = f"tg://user?id={target_id}"
         is_active, valid_until = _is_user_active(settings)
         if is_active:
             sisa = "Unlimited" if settings.get('role') == 'admin' else f"{(valid_until - datetime.now(timezone.utc)).days} hari"
@@ -1466,19 +1499,21 @@ def register_handlers(bot):
         mp = settings.get('marketplace', 'shopee').capitalize()
         fee = settings.get('admin_fee', '-')
         ref_count = settings.get('referral_count') or 0
-        markup = None
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        if profile_url:
+            markup.row(types.InlineKeyboardButton("👤 Buka Profil", url=profile_url))
         if show_actions:
-            markup = types.InlineKeyboardMarkup(row_width=2)
             markup.add(
                 types.InlineKeyboardButton("➕ Aktifkan", callback_data=f"adm:add:{target_id}"),
                 types.InlineKeyboardButton("⏳ Perpanjang", callback_data=f"adm:extend:{target_id}"),
                 types.InlineKeyboardButton("⛔ Nonaktifkan", callback_data=f"adm:suspend:{target_id}"),
                 types.InlineKeyboardButton("‹ Daftar pengguna", callback_data="adm:users:0"),
             )
-        bot.reply_to(
-            message,
+        info = (
             f"🔍 <b>Info User</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 Nama: {escape(name) or '—'}\n"
+            f"📲 Username: {escape('@' + username) if username else '—'}\n"
             f"🆔 Chat ID: <code>{target_id}</code>\n"
             f"📋 Plan: {settings.get('plan_type', '-')}\n"
             f"📊 Status: {status}\n"
@@ -1486,31 +1521,24 @@ def register_handlers(bot):
             f"📅 Berlaku s/d: {valid_until_str[:10]}\n"
             f"🛒 Marketplace: {mp} ({fee}%)\n"
             f"👥 Referral: {ref_count} orang\n"
-            f"🔗 Diajak oleh: {settings.get('referred_by') or '-'}",
-            parse_mode="HTML", reply_markup=markup,
+            f"🔗 Diajak oleh: {settings.get('referred_by') or '-'}"
         )
+        if not profile_url:
+            info += "\nProfil Telegram tidak tersedia."
+        try:
+            bot.reply_to(message, info, parse_mode="HTML", reply_markup=markup if markup.keyboard else None)
+        except apihelper.ApiTelegramException as exc:
+            # Telegram can reject ID links when the user's privacy settings change.
+            if not profile_url or exc.error_code != 400 or "BUTTON" not in exc.description.upper():
+                raise
+            markup.keyboard.pop(0)
+            bot.reply_to(message, info + "\nProfil Telegram tidak tersedia.", parse_mode="HTML",
+                         reply_markup=markup if markup.keyboard else None)
 
     @bot.message_handler(commands=['users'])
     def handle_users(message):
-        if not _check_admin(bot, message):
-            return
-        users = database.get_all_users()
-        if not users:
-            bot.reply_to(message, "Tidak ada user.")
-            return
-
-        reply = "👥 <b>DAFTAR USER</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-        active = 0
-        for u in users:
-            ok, v = _is_user_active(u)
-            status = "🟢" if ok else "🔴"
-            if ok:
-                active += 1
-            sisa_lbl = "admin" if u.get('role') == 'admin' else (f"{(v - datetime.now(timezone.utc)).days}h" if ok else "exp")
-            reply += f"{status} <code>{u.get('chat_id')}</code> ({u.get('plan_type', 'none')} | {sisa_lbl})\n"
-
-        reply += f"\nTotal: <b>{len(users)}</b> | Aktif: <b>{active}</b> | Nonaktif: <b>{len(users) - active}</b>"
-        _send_long_message(bot, message.chat.id, reply, reply_to=message)
+        if message.chat.type == "private" and _check_admin(bot, message):
+            show_admin_users(message)
 
     @bot.message_handler(commands=['statistik'])
     def handle_statistik(message):
@@ -1896,12 +1924,25 @@ def register_handlers(bot):
         page_size = 8
         last = (len(users) - 1) // page_size
         page = min(page, last)
-        markup = types.InlineKeyboardMarkup(row_width=2)
-        for user in users[page * page_size:(page + 1) * page_size]:
-            active, _ = _is_user_active(user)
+        visible = users[page * page_size:(page + 1) * page_size]
+        profiles = admin_profiles(str(user["chat_id"]) for user in visible)
+        active_count = sum(_is_user_active(user)[0] for user in users)
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        for user in visible:
+            active, until = _is_user_active(user)
             status = "Admin" if user.get("role") == "admin" else "Aktif" if active else "Nonaktif"
-            chat_id = user["chat_id"]
-            markup.add(types.InlineKeyboardButton(f"{chat_id} · {status}", callback_data=f"adm:user:{chat_id}"))
+            chat_id = str(user["chat_id"])
+            username, name, _ = profiles.get(chat_id, ("", "", True))
+            label = f"@{username}" if username else name or chat_id
+            if len(label) > 33:
+                label = label[:32] + "…"
+            if active and user.get("role") != "admin":
+                days = (until - datetime.now(timezone.utc)).days
+                plan = user.get("plan_type")
+                if plan and plan != "none":
+                    status += f" · {plan}"
+                status += f" · {days} hari" if days > 0 else " · <1 hari"
+            markup.row(types.InlineKeyboardButton(f"{label} · {status}", callback_data=f"adm:user:{chat_id}"))
         navigation = []
         if page:
             navigation.append(types.InlineKeyboardButton("‹ Sebelumnya", callback_data=f"adm:users:{page - 1}"))
@@ -1909,7 +1950,13 @@ def register_handlers(bot):
             navigation.append(types.InlineKeyboardButton("Berikutnya ›", callback_data=f"adm:users:{page + 1}"))
         if navigation:
             markup.row(*navigation)
-        bot.reply_to(message, f"Pilih pengguna untuk melihat atau mengubah langganannya.\nHalaman {page + 1}/{last + 1}", reply_markup=markup)
+        bot.reply_to(
+            message,
+            f"👥 Daftar Pengguna · {len(users)} total\n"
+            f"Aktif {active_count} · Nonaktif {len(users) - active_count}\n\n"
+            f"Pilih pengguna untuk membuka profil atau mengelola langganan.\nHalaman {page + 1}/{last + 1}",
+            reply_markup=markup,
+        )
 
     def guide_admin_user(message, mode, target=None):
         if target is None:
