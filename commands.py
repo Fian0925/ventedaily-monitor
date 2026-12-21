@@ -12,6 +12,7 @@ from telebot import apihelper, types
 
 import database
 import calculator
+import promotions
 import config
 
 WIB = timezone(timedelta(hours=7))
@@ -50,6 +51,7 @@ BTN_ADMIN_USERS = "📋 Daftar Pengguna"
 BTN_ADMIN_STATS = "📊 Ringkasan"
 BTN_ADMIN_PAYMENTS = "💳 Cek Pembayaran"
 BTN_ADMIN_PLANS = "📦 Kelola Paket"
+BTN_ADMIN_PROMOS = "🏷️ Kelola Promo"
 BTN_ADMIN_CHECK = "🔎 Cari ID Telegram"
 BTN_ADMIN_ADD = "➕ Aktifkan Pengguna"
 BTN_ADMIN_EXTEND = "⏳ Perpanjang"
@@ -76,7 +78,7 @@ ADMIN_ACCOUNT_BUTTONS = {
     BTN_ADMIN_EXTEND, BTN_ADMIN_SUSPEND, BTN_ADMIN_BROADCAST,
 }
 ADMIN_PAYMENT_BUTTONS = {
-    BTN_ADMIN_BILLING, BTN_ADMIN_PAYMENTS, BTN_ADMIN_PLANS, BTN_ADMIN_PLAN_ADD, BTN_ADMIN_PLAN_EDIT, BTN_ADMIN_QRIS,
+    BTN_ADMIN_BILLING, BTN_ADMIN_PAYMENTS, BTN_ADMIN_PLANS, BTN_ADMIN_PROMOS, BTN_ADMIN_PLAN_ADD, BTN_ADMIN_PLAN_EDIT, BTN_ADMIN_QRIS,
 }
 MENU_BUTTON_TEXTS = {
     BTN_CARI, BTN_DASHBOARD, BTN_CEK_PESANAN, BTN_BARU, BTN_RESTOCK, BTN_KATALOG, BTN_HITUNG,
@@ -1126,10 +1128,10 @@ def register_handlers(bot):
             bot.reply_to(message, help_text, parse_mode="HTML", reply_markup=get_main_keyboard(True, is_admin=has_admin_menu))
         else:
             # Ambil harga paket termurah secara dinamis jika tersedia
-            promo_line = "Mulai dari <b>Rp 800-an / hari</b> untuk menghemat waktumu!"
+            promo_line = "Lihat harga terbaru di menu Langganan."
             try:
                 import payments as _pay
-                plans = _pay.get_active_plans()
+                plans = _pay.get_active_plans(chat_id)
                 if plans:
                     cheapest = min(plans, key=lambda p: int(p.get('price', 9999999)))
                     promo_line = (
@@ -2205,6 +2207,8 @@ def register_handlers(bot):
             def confirm_field(reply, text):
                 value = parse_value(text)
                 summary = f"{current['name']}\n{label} {previous} → {format_value(value)}"
+                if field == "price" and current.get("promo_enabled") and value <= current["promo_price"]:
+                    summary += "\n⚠️ Harga promo tidak akan berlaku selama harga normal sama atau lebih murah."
                 confirm_admin_change(
                     reply, "billing", summary,
                     lambda origin: payments.edit_admin_plan_field(bot, origin, current, field, value),
@@ -2283,7 +2287,7 @@ def register_handlers(bot):
         found_page = mode == "found" and re.fullmatch(r"([0-9a-f]{12})_(\d{1,6})", value)
         plan_fields = {"planprice": "price", "planname": "name", "plandays": "duration_days"}
         plan_action = (
-            mode in {"plan", "planon", "planoff", "newplan", "plans", *plan_fields}
+            mode in {"plan", "planon", "planoff", "newplan", "plans", *plan_fields, *promotions.ACTIONS}
             and re.fullmatch(r"[a-z0-9_-]{1,24}", value)
         )
         if not ((accounts and (user_action or user_list or find_user or found_page)) or (billing and plan_action)):
@@ -2301,6 +2305,8 @@ def register_handlers(bot):
             show_admin_users(message, int(value))
         elif user_action:
             guide_admin_user(message, mode, value)
+        elif mode in promotions.ACTIONS:
+            promotions.manage(bot, message, mode, value, prompt_menu_input, confirm_admin_change)
         elif mode == "plan" or mode in plan_fields:
             guide_admin_plan(message, value, field=plan_fields.get(mode))
         elif mode == "newplan":
@@ -2325,11 +2331,10 @@ def register_handlers(bot):
             rows = []
             if billing:
                 rows.append((BTN_ADMIN_PAYMENTS, BTN_ADMIN_PLANS))
+                rows.append((BTN_ADMIN_PROMOS, BTN_ADMIN_QRIS))
             if accounts:
                 rows.append((BTN_ADMIN_ACCOUNTS, BTN_ADMIN_BROADCAST))
-            more = ((BTN_ADMIN_STATS,) if accounts else ()) + ((BTN_ADMIN_QRIS,) if billing else ())
-            if more:
-                rows.append(more)
+                rows.append((BTN_ADMIN_STATS,))
             rows.append((BTN_MENU,))
             bot.reply_to(message, "🛠 Menu Admin\nPilih tugas yang ingin kamu kerjakan.", reply_markup=reply_keyboard(*rows))
         elif accounts and button in ADMIN_ACCOUNT_BUTTONS:
@@ -2358,13 +2363,15 @@ def register_handlers(bot):
                 keyboard = reply_keyboard(
                     (BTN_ADMIN_PAYMENTS, BTN_ADMIN_PLANS),
                     (BTN_ADMIN_PLAN_ADD, BTN_ADMIN_PLAN_EDIT),
-                    (BTN_ADMIN_QRIS,), (BTN_ADMIN, BTN_MENU),
+                    (BTN_ADMIN_PROMOS, BTN_ADMIN_QRIS), (BTN_ADMIN, BTN_MENU),
                 )
                 bot.reply_to(message, "Pilih alat pembayaran atau pengaturan paket.", reply_markup=keyboard)
             elif button == BTN_ADMIN_PAYMENTS:
                 payments.show_admin_payments(bot, message)
             elif button == BTN_ADMIN_PLANS:
                 payments.show_admin_plans(bot, message, guided=True)
+            elif button == BTN_ADMIN_PROMOS:
+                promotions.manage(bot, message, "promos", "0", prompt_menu_input, confirm_admin_change)
             elif button == BTN_ADMIN_QRIS:
                 payments.show_qris_diagnostics(bot, message, guided=True)
             elif button == BTN_ADMIN_PLAN_ADD:

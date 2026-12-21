@@ -202,10 +202,21 @@ def _normalize_code(value: str) -> str:
     return code
 
 
-def get_active_plans() -> List[dict]:
-    return _get(
-        "subscription_plans?is_active=eq.true&order=sort_order.asc,duration_days.asc"
-    )
+def plan_offers(chat_id=None) -> List[dict]:
+    """A null customer requests the admin view with usage and inactive plans."""
+    return database.call_rpc("monitor_plan_offers", {
+        "p_chat_id": str(chat_id) if chat_id is not None else None,
+    })
+
+
+def get_active_plans(chat_id) -> List[dict]:
+    plans = plan_offers(chat_id)
+    for plan in plans:
+        if plan["promo_state"] == "active":
+            plan["normal_price"] = plan["price"]
+            plan["price"] = plan["promo_price"]
+            plan["offer_id"] = plan["promo_id"]
+    return plans
 
 
 def get_all_plans() -> List[dict]:
@@ -279,13 +290,28 @@ def _invoice() -> str:
     return f"VD{date}-{secrets.token_hex(3).upper()}"
 
 
+WIB = timezone(timedelta(hours=7))
+
+
+def _as_wib(timestamp):
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(WIB)
+
+
+def _payment_status(row):
+    # Supabase keeps the original pending record for the audit trail.
+    if (row["status"] == "pending" and row.get("promo_expires_at")
+            and _as_wib(row["promo_expires_at"]) <= datetime.now(WIB)):
+        return {**row, "status": "expired"}
+    return row
+
+
 def get_payment(invoice: str) -> Optional[dict]:
     rows = _get(
         "payment_requests?invoice=eq."
         + requests.utils.quote(invoice, safe="")
         + "&limit=1"
     )
-    return rows[0] if rows else None
+    return _payment_status(rows[0]) if rows else None
 
 
 def latest_open_payment(chat_id) -> Optional[dict]:
@@ -296,7 +322,8 @@ def latest_open_payment(chat_id) -> Optional[dict]:
         + "&status=in.(pending,waiting_verification,processing)"
         + "&order=created_at.desc&limit=1"
     )
-    return rows[0] if rows else None
+    payment = _payment_status(rows[0]) if rows else None
+    return None if payment and payment["status"] == "expired" else payment
 
 
 def latest_payment(chat_id) -> Optional[dict]:
@@ -306,43 +333,21 @@ def latest_payment(chat_id) -> Optional[dict]:
         + cid
         + "&order=created_at.desc&limit=1"
     )
-    return rows[0] if rows else None
+    return _payment_status(rows[0]) if rows else None
 
 
-def create_payment(chat_id: int, username: Optional[str], plan: dict) -> dict:
-    existing = latest_open_payment(chat_id)
-    if existing:
-        # Do not allow replacing an invoice already awaiting admin verification.
-        if existing["status"] in {"waiting_verification", "processing"}:
-            return existing
-        # Reuse pending invoice only when the same plan is selected.
-        if existing.get("plan_code") == plan["code"]:
-            return existing
-        _patch(
-            "payment_requests?invoice=eq."
-            + requests.utils.quote(existing["invoice"], safe="")
-            + "&status=eq.pending",
-            {"status": "cancelled"},
-        )
-
-    rows = _post(
-        "payment_requests",
-        {
-            "invoice": _invoice(),
-            "chat_id": str(chat_id),
-            "username": username or "",
-            "plan_code": plan["code"],
-            "plan_name": plan["name"],
-            "plan_type": plan.get("plan_type") or "pro",
-            "duration_days": int(plan["duration_days"]),
-            "amount": int(plan["price"]),
-            "status": "pending",
-        },
-    )
-    return rows[0]
+def create_payment(chat_id, username, code, amount, days, promo_id):
+    return database.call_rpc("create_monitor_invoice", {
+        "p_chat_id": str(chat_id), "p_username": username or "", "p_invoice": _invoice(),
+        "p_code": code, "p_amount": amount, "p_days": days, "p_promo_id": promo_id,
+    })
 
 
-def submit_payment(invoice: str) -> Optional[dict]:
+def submit_payment(invoice: str, current: dict) -> Optional[dict]:
+    if current.get("promo_id"):
+        return database.call_rpc("submit_monitor_promo", {
+            "p_invoice": invoice, "p_chat_id": str(current["chat_id"]),
+        }) or get_payment(invoice)
     rows = _patch(
         "payment_requests?invoice=eq."
         + requests.utils.quote(invoice, safe="")
@@ -416,6 +421,7 @@ def _subscription_info(chat_id) -> Tuple[dict, datetime, bool]:
 
 def _status_label(status: str) -> str:
     return {
+        "expired": "⌛ Promo kedaluwarsa. Jangan bayar. Jika sudah transfer, hubungi admin.",
         "pending": "🟡 Menunggu pembayaran",
         "waiting_verification": "🕒 Menunggu verifikasi admin",
         "processing": "🔎 Sedang diverifikasi",
@@ -438,8 +444,8 @@ def _plans_markup(plans: List[dict]) -> types.InlineKeyboardMarkup:
     for plan in plans:
         markup.add(
             types.InlineKeyboardButton(
-                f"💳 {_plan_label(plan)}",
-                callback_data=f"plan:{plan['code']}",
+                ("🔥 Ambil promo · " if plan.get("offer_id") else "💳 ") + _plan_label(plan),
+                callback_data=f"plan:{plan['code']}:{plan['price']}:{plan['duration_days']}:{plan.get('offer_id', '-')}",
             )
         )
     markup.row(
@@ -458,7 +464,7 @@ def _send_plans_menu(bot, chat_id: int, reply_to=None) -> None:
         else:
             bot.send_message(chat_id, text)
         return
-    plans = get_active_plans()
+    plans = get_active_plans(chat_id)
     if not plans:
         text = "⚠️ Belum ada paket langganan aktif. Hubungi admin."
         markup = types.InlineKeyboardMarkup().add(_support_button())
@@ -473,9 +479,19 @@ def _send_plans_menu(bot, chat_id: int, reply_to=None) -> None:
             "Pilih paket:",
         ]
         for plan in plans:
-            lines.append(
-                f"• <b>{escape(plan['name'])}</b> — {int(plan['duration_days'])} hari — <b>{_format_rupiah(int(plan['price']))}</b>"
-            )
+            title = f"<b>{escape(plan['name'])}</b> · {plan['duration_days']} hari"
+            price = _format_rupiah(plan["price"])
+            if not plan.get("offer_id"):
+                lines.append(f"• {title} — <b>{price}</b>")
+                continue
+            last = _as_wib(plan["promo_end"]) - timedelta(seconds=1)
+            lines.extend([
+                f"🔥 {title}",
+                f"<s>{_format_rupiah(plan['normal_price'])}</s> → <b>{price}</b> · Hemat {_format_rupiah(plan['normal_price'] - plan['price'])}",
+                f"Hingga {last:%d/%m/%Y %H:%M} WIB" + (" · Kuota terbatas" if plan.get("promo_quota") else ""),
+                ("Khusus pembelian pertama" if plan["promo_new_only"] else "Sekali per akun") + " · Konfirmasi dalam 30 menit",
+                "",
+            ])
         lines += [
             "",
             "Nominal QRIS akan terisi otomatis. Setelah membayar, tekan <b>Saya Sudah Bayar</b> dan tunggu verifikasi admin.",
@@ -488,7 +504,20 @@ def _send_plans_menu(bot, chat_id: int, reply_to=None) -> None:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 
+def _promo_receipt(payment):
+    if not payment.get("promo_id"):
+        return ""
+    text = f"🏷 Promo · Harga normal <s>{_format_rupiah(payment['normal_price'])}</s>\n"
+    if payment["status"] == "pending":
+        deadline = _as_wib(payment["promo_expires_at"])
+        text += f"⏰ Bayar dan konfirmasi sebelum <b>{deadline:%d/%m/%Y %H:%M:%S} WIB</b>. Setelah itu jangan transfer.\n"
+    return text
+
+
 def _show_qris(bot, chat_id: int, payment: dict) -> None:
+    if _payment_status(payment)["status"] == "expired":
+        bot.send_message(chat_id, _status_label("expired"))
+        return
     if not QRIS_STATIC_PAYLOAD:
         bot.send_message(
             chat_id,
@@ -518,6 +547,7 @@ def _show_qris(bot, chat_id: int, payment: dict) -> None:
         f"📄 Invoice: <code>{invoice}</code>\n"
         f"📦 Paket: <b>{escape(payment.get('plan_name') or payment.get('plan_code') or 'Pro')}</b>\n"
         f"⏳ Durasi: {payment['duration_days']} hari\n"
+        f"{_promo_receipt(payment)}"
         f"💰 Total: <b>{_format_rupiah(int(payment['amount']))}</b>\n\n"
         "Scan QR menggunakan DANA, GoPay, atau aplikasi bank yang mendukung QRIS. Nominal sudah terisi otomatis.\n\n"
         "Setelah pembayaran sukses, tekan <b>✅ Saya Sudah Bayar</b>. Akun baru aktif setelah admin mengecek dana masuk."
@@ -544,6 +574,7 @@ def _payment_review(payment, *, from_queue=False):
         f"🆔 Telegram ID: <code>{payment['chat_id']}</code>\n"
         f"📦 Paket: <b>{escape(payment.get('plan_name') or payment.get('plan_code') or '-')}</b>\n"
         f"⏳ Durasi: {payment['duration_days']} hari\n"
+        f"{_promo_receipt(payment)}"
         f"💰 Nominal: <b>{_format_rupiah(int(payment['amount']))}</b>\n\n"
         "Cocokkan nominal dengan mutasi atau notifikasi QRIS merchant sebelum memilih Dana masuk."
     )
@@ -680,10 +711,13 @@ def send_invoice_info(bot, chat_id: int, reply_to=None) -> None:
     markup = types.InlineKeyboardMarkup()
     if payment["status"] == "pending":
         markup.add(types.InlineKeyboardButton("💳 Tampilkan QRIS", callback_data=f"pay_qr:{payment['invoice']}"))
+        markup.add(types.InlineKeyboardButton("❌ Batalkan tagihan", callback_data=f"pay_cancel:{payment['invoice']}"))
+    markup.add(_support_button())
     markup.add(types.InlineKeyboardButton("🔄 Cek Status", callback_data=f"pay_status:{payment['invoice']}"))
     text = (
         f"📄 <code>{payment['invoice']}</code>\n"
         f"Paket: <b>{escape(payment.get('plan_name') or payment.get('plan_code') or '-')}</b>\n"
+        f"{_promo_receipt(payment)}"
         f"Total: <b>{_format_rupiah(int(payment['amount']))}</b>\n"
         f"Status: {_status_label(payment['status'])}"
     )
@@ -763,10 +797,11 @@ def show_admin_plan_details(bot, message, plan, *, updated=False):
         types.InlineKeyboardButton("📅 Ubah Durasi", callback_data=f"adm:plandays:{code}"),
         types.InlineKeyboardButton("‹ Kelola Paket", callback_data="adm:plans:0"),
     )
+    markup.add(types.InlineKeyboardButton("🏷️ Kelola Promo", callback_data=f"adm:promo:{code}"))
     heading = "✅ Perubahan disimpan.\n\n" if updated else ""
     text = (
         f"{heading}<b>{escape(plan['name'])}</b>\n"
-        f"Harga <b>{_format_rupiah(int(plan['price']))}</b>\n"
+        f"Harga normal <b>{_format_rupiah(int(plan['price']))}</b>\n"
         f"Durasi {plan['duration_days']} hari · {status}\n"
         f"Kode <code>{escape(code)}</code>"
     )
@@ -992,13 +1027,21 @@ def register_handlers(bot) -> None:
     @bot.callback_query_handler(func=lambda call: call.data.startswith("plan:"))
     def callback_plan(call):
         bot.answer_callback_query(call.id)
-        code = call.data.split(":", 1)[1]
+        customer = call.from_user.id
         try:
-            plan = get_plan(code, active_only=True)
-            if not plan:
-                bot.send_message(call.from_user.id, "⚠️ Paket sudah tidak tersedia. Ketik /langganan untuk melihat paket terbaru.")
-                return
-            payment = create_payment(call.from_user.id, call.from_user.username, plan)
+            quote = re.fullmatch(r"plan:([a-z0-9_-]{1,24}):(\d{1,8}):(\d{1,4}):([a-f0-9]{12}|-)", call.data)
+            if not quote:
+                bot.send_message(customer, "Pilih lagi dari daftar harga terbaru berikut.")
+                return _send_plans_menu(bot, customer)
+            code, amount, days, promo_id = quote.groups()
+            payment = create_payment(customer, getattr(call.from_user, "username", None), code,
+                                     int(amount), int(days), None if promo_id == "-" else promo_id)
+            if payment.get("error") == "changed":
+                bot.send_message(customer, "Harga, kuota, atau paket sudah berubah. Pilih lagi untuk melanjutkan.")
+                return _send_plans_menu(bot, customer)
+            if payment.get("error") == "pending":
+                bot.send_message(customer, "Kamu masih punya tagihan lain. Jika belum dibayar, batalkan dulu lalu pilih paket lagi.")
+                return send_invoice_info(bot, customer)
             # Existing invoice may be awaiting verification for a different plan.
             if payment["status"] in {"waiting_verification", "processing"}:
                 bot.send_message(
@@ -1014,19 +1057,7 @@ def register_handlers(bot) -> None:
     @bot.callback_query_handler(func=lambda call: call.data == "pay_latest")
     def callback_latest(call):
         bot.answer_callback_query(call.id)
-        try:
-            payment = latest_payment(call.from_user.id)
-        except Exception as exc:
-            bot.send_message(call.from_user.id, f"⚠️ Error: {exc}")
-            return
-        if not payment:
-            bot.send_message(call.from_user.id, "📭 Belum ada tagihan.")
-            return
-        bot.send_message(
-            call.from_user.id,
-            f"📄 <code>{payment['invoice']}</code>\nPaket: <b>{escape(payment.get('plan_name') or '-')}</b>\nStatus: {_status_label(payment['status'])}",
-            parse_mode="HTML",
-        )
+        send_invoice_info(bot, call.from_user.id)
 
     @bot.callback_query_handler(func=lambda call: call.data.startswith("pay_qr:"))
     def callback_qr(call):
@@ -1082,7 +1113,7 @@ def register_handlers(bot) -> None:
             if current["status"] not in {"pending", "waiting_verification"}:
                 bot.answer_callback_query(call.id, _status_label(current["status"]), show_alert=True)
                 return
-            payment = submit_payment(invoice) if current["status"] == "pending" else current
+            payment = submit_payment(invoice, current) if current["status"] == "pending" else current
             if not payment or payment["status"] != "waiting_verification":
                 status = _status_label(payment["status"]) if payment else "Tagihan tidak ditemukan."
                 bot.answer_callback_query(call.id, status, show_alert=True)

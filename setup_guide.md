@@ -3,10 +3,19 @@
 1. Buat bot melalui [@BotFather](https://t.me/BotFather). Mulai percakapan dengan bot dan gunakan respons `getUpdates` untuk memperoleh ID chat admin.
 2. Siapkan environment variable di host bot. Isi `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SUPABASE_URL`, dan `SUPABASE_SECRET_KEY` (atau `SUPABASE_SERVICE_ROLE_KEY` untuk kunci JWT lama). Simpan kunci server di host bot. Atur `QRIS_STATIC_PAYLOAD` untuk menerima pembayaran. `PAYMENT_ADMIN_CHAT_ID` opsional dan default-nya mengikuti `TELEGRAM_CHAT_ID`.
 3. Jalankan [supabase_setup.sql](supabase_setup.sql) di Supabase SQL Editor sebagai pemilik database. Skrip bisa dijalankan ulang, mempertahankan data lama, dan mengaktifkan RLS pada tabel bot. Siapkan akses kunci server sebelum menjalankannya. Untuk instalasi baru, buat paket aktif melalui `/paketadd` sebelum menerima pembayaran.
-4. Jalankan `pip install -r requirements.txt` dan `python monitor.py`. Untuk deploy yang sudah berjalan, hentikan proses bot lama sebelum menjalankan migrasi, lalu nyalakan versi ini dengan konfigurasi server di atas.
-5. Jalankan tes lokal dengan `python -m unittest discover -s tests`.
+4. Jalankan [migrasi promo langganan](supabase/migrations/20261221041114_subscription_promotions.sql) sebelum menjalankan versi bot ini. Migrasi menambah fungsi harga dan tagihan yang dipakai semua paket. Harga lama tetap berlaku sampai admin mengatur promo.
+5. Jalankan `pip install -r requirements.txt` dan `python monitor.py`. Untuk deploy yang sudah berjalan, hentikan proses bot lama sebelum menjalankan migrasi, lalu nyalakan versi ini dengan konfigurasi server di atas.
+6. Jalankan tes lokal dengan `python -m unittest discover -s tests`.
 
 Jika ada invoice lama berstatus `processing`, cocokkan mutasi dan masa aktif pengguna sebelum mengubah statusnya. Versi lama bisa terhenti setelah menambah masa aktif. Invoice yang menunggu verifikasi dan belum memiliki penanda pengiriman dapat memunculkan pengingat admin setelah deploy.
+
+## Promo langganan
+
+Di chat pribadi, admin pembayaran membuka **Menu Admin → Kelola Promo → pilih paket → Buat promo**. Pilih semua pengguna atau pembelian pertama (belum ada tagihan lunas, termasuk pengguna trial). Isi harga promo, tanggal mulai, tanggal terakhir, dan kuota. Ketik `hari ini` atau tanggal `DD/MM/YYYY`. Hari terakhir berlaku sampai 23.59 WIB. Kuota `0` berarti tanpa batas. Periksa ringkasan sebelum menyimpan.
+
+Satu paket memiliki satu promo pada satu waktu. **Edit promo** mempertahankan kuota yang terpakai. Ketik `-` untuk mempertahankan satu nilai. **Jeda** menghentikan promo untuk tagihan baru. Setelah promo selesai, admin dapat membuat promo baru dengan hitungan baru. Pengguna bisa menebus setiap promo satu kali.
+
+Harga dan kuota diperiksa ulang saat tagihan dibuat. Tagihan promo mengunci harga selama 30 menit meski promo berakhir lebih awal. Pembeli harus menekan **Saya Sudah Bayar** sebelum tenggat. Pengajuan yang menunggu verifikasi tetap memakai kuota. Tagihan yang dibatalkan, ditolak, atau melewati tenggat sebelum diajukan melepaskan kuota. QRIS dibuat dari QR statis sehingga gambar yang disimpan masih bisa dipindai. Jika transfer terjadi setelah tenggat, periksa dana secara manual dan bantu pelanggan melalui admin.
 
 ## Telegram Mini App
 
