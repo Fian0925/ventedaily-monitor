@@ -512,7 +512,7 @@ def rekap_harian_job():
         lainnya = [e for e in events if e.get('event_type') not in ('restock', 'habis', 'new', 'baru')]
 
         msg = (
-            f"📊 <b>REKAP STOK HARIAN</b>\n"
+            f"📊 <b>AKTIVITAS STOK 24 JAM</b>\n"
             f"📅 {hari_ini}\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n\n"
         )
@@ -527,7 +527,7 @@ def rekap_harian_job():
 
         msg += (
             f"\n<b>Total perubahan: {len(events)}</b>\n\n"
-            f"💡 Ketik /perubahan untuk detail lengkap"
+            f"💡 /perubahan untuk riwayat aktivitas.\n/rekap untuk selisih stok pukul 18.00 WIB."
         )
 
         users = database.get_active_users()

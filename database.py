@@ -143,6 +143,16 @@ def get_user_stats():
     }
 
 
+def daily_stock_closes(start, end):
+    response = session.get(
+        f"{SUPABASE_URL}/daily_stock_closes",
+        params={"close_date": f"in.({start},{end})", "select": "close_date,sampled_at,stocks"},
+        timeout=15,
+    )
+    response.raise_for_status()
+    return {row["close_date"]: row for row in response.json() if row.get("stocks")}
+
+
 def get_events(event_type=None, days=1, specific_date=None):
     from datetime import date, datetime, time, timedelta, timezone
 

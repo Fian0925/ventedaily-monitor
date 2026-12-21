@@ -31,6 +31,7 @@ BTN_RESTOCK = "🔄 Restock"
 BTN_KATALOG = "📋 Buat Katalog"
 BTN_HITUNG = "🧮 Hitung Harga"
 BTN_LAPORAN = "📊 Laporan"
+BTN_REKAP = "📊 Rekap Harian"
 BTN_PROFIL = "👤 Profil & Pengaturan"
 BTN_LANGGANAN = "💎 Langganan"
 BTN_PAKET = "💎 Paket Langganan"
@@ -82,7 +83,7 @@ ADMIN_PAYMENT_BUTTONS = {
 }
 MENU_BUTTON_TEXTS = {
     BTN_CARI, BTN_DASHBOARD, BTN_CEK_PESANAN, BTN_BARU, BTN_RESTOCK, BTN_KATALOG, BTN_HITUNG,
-    BTN_LAPORAN, BTN_PROFIL, BTN_LANGGANAN, BTN_PAKET, BTN_TRIAL, BTN_TAGIHAN,
+    BTN_LAPORAN, BTN_REKAP, BTN_PROFIL, BTN_LANGGANAN, BTN_PAKET, BTN_TRIAL, BTN_TAGIHAN,
     BTN_MENU, BTN_RIWAYAT, BTN_PANTAUAN, BTN_HARIAN, BTN_MINGGUAN, BTN_TANGGAL, BTN_STATUS, BTN_BANTUAN,
     BTN_ADMIN,
 } | ADMIN_ACCOUNT_BUTTONS | ADMIN_PAYMENT_BUTTONS | ADMIN_BUTTON_ALIASES.keys()
@@ -104,8 +105,9 @@ def get_main_keyboard(is_active=True, *, is_admin=False, can_trial=True):
             (BTN_DASHBOARD, BTN_CEK_PESANAN),
             (BTN_CARI, BTN_RIWAYAT),
             (BTN_KATALOG, BTN_HITUNG),
-            (BTN_LAPORAN, BTN_PROFIL),
-            (BTN_LANGGANAN, BTN_BANTUAN),
+            (BTN_REKAP, BTN_LAPORAN),
+            (BTN_PROFIL, BTN_LANGGANAN),
+            (BTN_BANTUAN,),
         ]
     else:
         rows = [
@@ -1055,6 +1057,8 @@ def count_or_idx(idx):
 
 
 def register_handlers(bot):
+    import daily_recap
+
     _broadcast_pending = {}
     admin_drafts = {}
     admin_lock = Lock()
@@ -1122,6 +1126,7 @@ def register_handlers(bot):
                 "Untuk cek stok cepat, ketik nama produk seperti <code>sasmita</code>.\n\n"
                 "• <b>Dashboard</b> dan <b>Cek Pesanan</b> membuka Mini App.\n"
                 "• <b>Riwayat Stok</b> memuat produk baru, restock, dan pantauan.\n"
+                "• <b>Rekap Harian</b> membandingkan stok per ukuran dari pukul 18.00 ke 18.00 WIB.\n"
                 "• <b>Laporan</b> memuat perubahan harian, laporan mingguan, dan pilihan tanggal.\n"
                 "• <b>Langganan</b> memuat pilihan paket dan cek tagihan."
             )
@@ -1391,6 +1396,17 @@ def register_handlers(bot):
             show_all=show_all, specific_date=specific_date,
             reply_to=message
         )
+
+    @bot.message_handler(commands=["rekap", "rekapharian"])
+    def handle_rekap(message):
+        if _check_subscription(bot, message):
+            daily_recap.show(bot, message)
+
+    @bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("rekap:"))
+    def callback_rekap(call):
+        bot.answer_callback_query(call.id)
+        if call.message and _check_subscription(bot, call.message):
+            daily_recap.show(bot, call.message, call.data)
 
     # =====================
     # /laporan — Laporan mingguan
@@ -2488,8 +2504,10 @@ def register_handlers(bot):
                 parse_mode="HTML"
             )
             bot.register_next_step_handler(msg, process_hitung_step)
+        elif txt == BTN_REKAP:
+            daily_recap.show(bot, message)
         elif txt == BTN_LAPORAN:
-            keyboard = reply_keyboard((BTN_HARIAN, BTN_MINGGUAN), (BTN_TANGGAL, BTN_MENU))
+            keyboard = reply_keyboard((BTN_HARIAN, BTN_MINGGUAN), (BTN_REKAP, BTN_TANGGAL), (BTN_MENU,))
             bot.reply_to(message, "Pilih jenis laporan stok.", reply_markup=keyboard)
         elif txt == BTN_HARIAN:
             _render_perubahan(bot, chat_id, filter_type=None, days=1, reply_to=message)

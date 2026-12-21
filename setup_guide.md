@@ -4,10 +4,17 @@
 2. Siapkan environment variable di host bot. Isi `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SUPABASE_URL`, dan `SUPABASE_SECRET_KEY` (atau `SUPABASE_SERVICE_ROLE_KEY` untuk kunci JWT lama). Simpan kunci server di host bot. Atur `QRIS_STATIC_PAYLOAD` untuk menerima pembayaran. `PAYMENT_ADMIN_CHAT_ID` opsional dan default-nya mengikuti `TELEGRAM_CHAT_ID`.
 3. Jalankan [supabase_setup.sql](supabase_setup.sql) di Supabase SQL Editor sebagai pemilik database. Skrip bisa dijalankan ulang, mempertahankan data lama, dan mengaktifkan RLS pada tabel bot. Siapkan akses kunci server sebelum menjalankannya. Untuk instalasi baru, buat paket aktif melalui `/paketadd` sebelum menerima pembayaran.
 4. Jalankan [migrasi promo langganan](supabase/migrations/20261221041114_subscription_promotions.sql) sebelum menjalankan versi bot ini. Migrasi menambah fungsi harga dan tagihan yang dipakai semua paket. Harga lama tetap berlaku sampai admin mengatur promo.
-5. Jalankan `pip install -r requirements.txt` dan `python monitor.py`. Untuk deploy yang sudah berjalan, hentikan proses bot lama sebelum menjalankan migrasi, lalu nyalakan versi ini dengan konfigurasi server di atas.
-6. Jalankan tes lokal dengan `python -m unittest discover -s tests`.
+5. Jalankan [migrasi rekap harian](supabase/migrations/20261221050011_daily_stock_closes.sql) setelah migrasi utama. Supabase menyimpan status per varian dari siklus pemantauan yang berhasil.
+6. Jalankan `pip install -r requirements.txt` dan `python monitor.py`. Untuk deploy yang sudah berjalan, hentikan proses bot lama sebelum menjalankan migrasi, lalu nyalakan versi ini dengan konfigurasi server di atas.
+7. Jalankan tes lokal dengan `python -m unittest discover -s tests`.
 
 Jika ada invoice lama berstatus `processing`, cocokkan mutasi dan masa aktif pengguna sebelum mengubah statusnya. Versi lama bisa terhenti setelah menambah masa aktif. Invoice yang menunggu verifikasi dan belum memiliki penanda pengiriman dapat memunculkan pengingat admin setelah deploy.
+
+## Rekap harian
+
+Pengguna aktif membuka **Rekap Harian** atau `/rekap` untuk membandingkan dua penutupan terakhir pukul 18.00 WIB. Setiap penutupan memakai data terbaru yang tersimpan antara 17.45 dan 18.00 WIB. Bot menunjukkan jam pencatatan sebenarnya. Sebelum pukul 18.00, laporan terbaru berakhir kemarin. Supabase menyimpan 35 hari kalender. Bila salah satu penutupan hilang, bot memberi tahu tanggal yang belum tersedia dan tidak melompati hari tersebut.
+
+Perbandingan mengikuti urutan Habis → Ready → Aman. Varian yang kembali ke status awal tidak muncul. Varian baru dan varian yang hilang dari katalog punya kelompok tersendiri. Gunakan filter atau unduh CSV untuk memeriksa seluruh daftar saat memperbarui stok toko. CSV ini merupakan daftar perubahan, bukan templat impor marketplace. Ringkasan aktivitas pagi dan `/perubahan` tetap menampilkan riwayat kejadian.
 
 ## Promo langganan
 
