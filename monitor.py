@@ -9,6 +9,7 @@ import telebot
 import config
 import database
 import commands
+import daily_recap
 import payments
 import mini_app
 
@@ -694,6 +695,10 @@ if __name__ == "__main__":
     t = threading.Thread(target=run_scheduler, daemon=True)
     t.start()
     
+    threading.Thread(
+        target=daily_recap.run_evening_worker, args=(bot,), name="daily-recap", daemon=True,
+    ).start()
+
     # Start the telegram bot listener
     telegram_thread = threading.Thread(
         target=bot.infinity_polling,

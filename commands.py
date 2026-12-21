@@ -1126,7 +1126,7 @@ def register_handlers(bot):
                 "Untuk cek stok cepat, ketik nama produk seperti <code>sasmita</code>.\n\n"
                 "• <b>Dashboard</b> dan <b>Cek Pesanan</b> membuka Mini App.\n"
                 "• <b>Riwayat Stok</b> memuat produk baru, restock, dan pantauan.\n"
-                "• <b>Rekap Harian</b> membandingkan stok per ukuran dari pukul 18.00 ke 18.00 WIB.\n"
+                "• <b>Rekap Harian</b> dikirim otomatis pukul 18.00 WIB. Ketik /rekap untuk membukanya lagi.\n"
                 "• <b>Laporan</b> memuat perubahan harian, laporan mingguan, dan pilihan tanggal.\n"
                 "• <b>Langganan</b> memuat pilihan paket dan cek tagihan."
             )

@@ -25,6 +25,7 @@ def closes(first, last):
 class RecapTests(TestCase):
     def setUp(self):
         self.addCleanup(recap._closed_period.cache_clear)
+        self.opening = self.enterContext(patch.object(database, "read_snapshot", return_value=None))
 
     def test_forward_back_and_partial_reversal(self):
         # A and B return to their starting point. C and D reverse only partially.
@@ -119,3 +120,105 @@ class RecapTests(TestCase):
         self.assertIn("dua hari berturut-turut", text)
         self.assertIn("22/12/2026", text)
         self.assertNotIn("Bertambah", text)
+
+    def test_first_evening_uses_real_sample_time_and_csv(self):
+        self.opening.return_value = {"updated_at": "2026-12-21T05:08:59Z",
+                                     "data": {"A SIZE M": {"stock": "Aman"}, "B": {"stock": "Ready"}}}
+        with patch.object(database, "daily_stock_closes", return_value=closes(None, {"A SIZE M": "Habis", "B": "Ready"})):
+            changes, samples = recap._closed_period(END)
+        self.opening.assert_called_once_with("rekap-start-2026-12-21")
+        self.assertEqual(changes, [recap.Change("down", "A", "M", "Aman", "Habis")])
+        text, _ = recap.render(END, changes, samples)
+        self.assertIn("21/12/2026 12:08:59 → 21/12/2026 18.00", text)
+        csv_data = recap.export_csv(END, changes, samples).getvalue().decode("utf-8-sig")
+        self.assertIn("21/12/2026 12:08:59", csv_data)
+        self.assertNotIn("20/12/2026", csv_data)
+
+    def test_opening_does_not_leak_to_other_days(self):
+        self.opening.return_value = {"updated_at": "2026-12-20T07:00:00Z", "data": {"A": {"stock": "Aman"}}}
+        with patch.object(database, "daily_stock_closes", return_value=closes(None, {"A": "Ready"})):
+            with self.assertRaises(recap.MissingCloses):
+                recap._closed_period(END)
+        with patch.object(database, "daily_stock_closes", return_value=closes({"A": "Habis"}, {"A": "Ready"})):
+            changes, samples = recap._closed_period(END)
+        self.assertEqual(changes[0].before, "Habis")
+        self.assertIn("20/12/2026 18.00 → 21/12/2026 18.00", recap.render(END, changes, samples)[0])
+        self.opening.assert_called_once()
+
+    def test_initial_menu_before_six(self):
+        bot = Mock()
+        self.opening.return_value = {"updated_at": "2026-12-21T05:08:59Z", "data": {"A": {"stock": "Aman"}}}
+        with (patch.object(database, "daily_stock_closes", return_value={}),
+              patch.object(recap, "datetime", wraps=datetime) as clock):
+            clock.now.return_value = datetime(2026, 12, 21, 15, tzinfo=commands.WIB)
+            recap.show(bot, telegram_message("/rekap"))
+        text = bot.reply_to.call_args.args[1]
+        self.assertIn("12:08:59", text)
+        self.assertIn("otomatis hari ini pukul 18.00 WIB", text)
+
+    def test_evening_delivery_reuses_report_and_handles_restart(self):
+        bot = Mock()
+        accounts = [{"chat_id": "42", "role": "admin"},
+                    {"chat_id": "43", "valid_until": "2099-01-01T00:00:00Z"},
+                    {"chat_id": "44", "valid_until": "2099-01-01T00:00:00Z", "plan_type": "suspended"},
+                    {"chat_id": "45", "valid_until": "2000-01-01T00:00:00Z"}]
+        with (
+            patch.object(database, "daily_stock_closes", return_value=closes({"A": "Habis"}, {"A": "Ready"})),
+            patch.object(database, "recap_accounts", return_value=accounts),
+            patch.object(database, "claim_daily_recap", side_effect=[True, True, False, False]) as claim,
+            patch.object(recap.time, "sleep"),
+        ):
+            recap.deliver_evening(bot, END)
+            recap.deliver_evening(bot, END)
+        self.assertEqual([c.args[0] for c in bot.send_message.call_args_list], ["42", "43"])
+        self.assertIn("Bertambah", bot.send_message.call_args.args[1])
+        self.assertIn("CSV", bot.send_message.call_args.kwargs["reply_markup"].to_json())
+        claim.assert_called_with("43", END)
+
+    def test_reminder_unique_key_ignores_account_renewals(self):
+        with patch.object(database.session, "post") as post:
+            post.return_value.json.side_effect = [[{"chat_id": "42"}], [], [{"chat_id": "42"}]]
+            self.assertTrue(database.claim_daily_recap("42", END))
+            self.assertFalse(database.claim_daily_recap("42", END))
+            self.assertEqual(post.call_args.kwargs["json"], {
+                "chat_id": "42", "valid_until": "2026-12-22T18:00:00+07:00", "reminder_key": "daily_recap"})
+            self.assertIn("ignore-duplicates", post.call_args.kwargs["headers"]["Prefer"])
+            self.assertTrue(database.claim_daily_recap("42", END + timedelta(days=1)))
+            self.assertEqual(post.call_args.kwargs["json"]["valid_until"], "2026-12-23T18:00:00+07:00")
+
+    def test_retry_only_definite_rate_limit_and_deliver_no_change(self):
+        bot = Mock()
+        rejected = recap.apihelper.ApiTelegramException("sendMessage", None, {
+            "error_code": 429, "description": "too many requests", "parameters": {"retry_after": 7}})
+        bot.send_message.side_effect = [rejected, None, TimeoutError()]
+        with (
+            patch.object(database, "daily_stock_closes", return_value=closes({"A": "Ready"}, {"A": "Ready"})),
+            patch.object(database, "recap_accounts", return_value=[{"chat_id": i, "role": "admin"} for i in (42, 43)]),
+            patch.object(database, "claim_daily_recap", return_value=True),
+            patch.object(recap.time, "sleep") as sleep,
+        ):
+            recap.deliver_evening(bot, END)
+        self.assertEqual([c.args[0] for c in bot.send_message.call_args_list], [42, 42, 43])
+        sleep.assert_any_call(7)
+        self.assertIn("Tidak ada perbedaan", bot.send_message.call_args.args[1])
+
+    def test_accounts_are_paginated(self):
+        with patch.object(database.session, "get") as get:
+            get.return_value.json.side_effect = [[{"chat_id": str(i)} for i in range(500)], [{"chat_id": "501"}]]
+            self.assertEqual(len(list(database.recap_accounts())), 501)
+            self.assertEqual(get.call_args.kwargs["params"]["chat_id"], "gt.499")
+
+    def test_evening_worker_wakes_at_six_and_then_tomorrow(self):
+        bot = Mock()
+        start = datetime(2026, 12, 21, 17, 59, 58, tzinfo=commands.WIB)
+        due = start + timedelta(seconds=4)
+        with (
+            patch.object(recap, "datetime", wraps=datetime) as clock,
+            patch.object(recap, "deliver_evening") as deliver,
+            patch.object(recap.time, "sleep", side_effect=[None, StopIteration]) as sleep,
+        ):
+            clock.now.side_effect = [start, start, due, due]
+            with self.assertRaises(StopIteration):
+                recap.run_evening_worker(bot)
+        deliver.assert_called_once_with(bot, END)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [4, 86400])

@@ -39,10 +39,10 @@ def save_snapshot(data, expected_updated_at, events):
     })
 
 
-def read_snapshot():
+def read_snapshot(snapshot_id="latest"):
     response = session.get(
         f"{SUPABASE_URL}/stock_snapshot",
-        params={"id": "eq.latest", "select": "data,updated_at"},
+        params={"id": f"eq.{snapshot_id}", "select": "data,updated_at"},
         timeout=15,
     )
     response.raise_for_status()
@@ -141,6 +141,36 @@ def get_user_stats():
         'trial': trial,
         'expired': expired,
     }
+
+
+def recap_accounts():
+    # Read only the access fields. Keyset pagination avoids the REST row cap.
+    params = {"select": "chat_id,role,plan_type,valid_until", "order": "chat_id.asc", "limit": 500}
+    while True:
+        response = session.get(f"{SUPABASE_URL}/user_settings", params=params, timeout=15)
+        response.raise_for_status()
+        rows = response.json()
+        if not rows:
+            return
+        yield from rows
+        if len(rows) < 500:
+            return
+        params = {**params, "chat_id": f"gt.{rows[-1]['chat_id']}"}
+
+
+def claim_daily_recap(chat_id, day):
+    """Atomically reserve one reminder until this report is superseded at the next close."""
+    from datetime import timedelta
+    response = session.post(
+        f"{SUPABASE_URL}/subscription_reminders",
+        params={"on_conflict": "chat_id,valid_until,reminder_key", "select": "chat_id"},
+        headers={"Prefer": "resolution=ignore-duplicates,return=representation"},
+        json={"chat_id": str(chat_id), "valid_until": f"{day + timedelta(days=1)}T18:00:00+07:00",
+              "reminder_key": "daily_recap"},
+        timeout=15,
+    )
+    response.raise_for_status()
+    return bool(response.json())
 
 
 def daily_stock_closes(start, end):

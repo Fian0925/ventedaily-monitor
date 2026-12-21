@@ -12,7 +12,9 @@ Jika ada invoice lama berstatus `processing`, cocokkan mutasi dan masa aktif pen
 
 ## Rekap harian
 
-Pengguna aktif membuka **Rekap Harian** atau `/rekap` untuk membandingkan dua penutupan terakhir pukul 18.00 WIB. Setiap penutupan memakai data terbaru yang tersimpan antara 17.45 dan 18.00 WIB. Bot menunjukkan jam pencatatan sebenarnya. Sebelum pukul 18.00, laporan terbaru berakhir kemarin. Supabase menyimpan 35 hari kalender. Bila salah satu penutupan hilang, bot memberi tahu tanggal yang belum tersedia dan tidak melompati hari tersebut.
+Bot mengirim **Rekap Harian** otomatis setiap pukul 18.00 WIB ke semua akun aktif, termasuk pada hari tanpa perubahan. Ketik `/rekap` untuk membukanya lagi. Saat bot hidup kembali setelah pukul 18.00 WIB pada hari yang sama, pengiriman dilanjutkan untuk akun yang belum mendapat giliran. Bot mencatat giliran sebelum mengirim melalui kunci unik di `subscription_reminders` dengan penanda `daily_recap` dan waktu penutupan berikutnya. Jika Telegram membatasi laju, bot mencoba lagi hingga dua kali. Jika Telegram tidak memberi kepastian penerimaan, bot menghindari pengiriman ulang agar pesan tidak ganda.
+
+Khusus hari pertama, jika belum ada penutupan kemarin dan ada data awal yang disimpan di `stock_snapshot` dengan ID `rekap-start-YYYY-MM-DD`, laporan memakai jam aktual data awal tersebut. Setelah itu rekap membandingkan dua penutupan berturut-turut. Setiap penutupan memakai data terbaru yang tersimpan antara 17.45 dan 18.00 WIB. Bot menunjukkan jam pencatatan sebenarnya. Sebelum pukul 18.00, laporan terbaru berakhir kemarin. Supabase menyimpan 35 hari kalender. Bila salah satu penutupan hilang, bot memberi tahu tanggal yang belum tersedia dan tidak melompati hari tersebut.
 
 Perbandingan mengikuti urutan Habis → Ready → Aman. Varian yang kembali ke status awal tidak muncul. Varian baru dan varian yang hilang dari katalog punya kelompok tersendiri. Gunakan filter atau unduh CSV untuk memeriksa seluruh daftar saat memperbarui stok toko. CSV ini merupakan daftar perubahan, bukan templat impor marketplace. Ringkasan aktivitas pagi dan `/perubahan` tetap menampilkan riwayat kejadian.
 
