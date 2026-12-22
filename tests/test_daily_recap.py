@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 from datetime import date, datetime, timedelta, timezone
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -129,7 +130,7 @@ class RecapTests(TestCase):
         self.opening.assert_called_once_with("rekap-start-2026-12-21")
         self.assertEqual(changes, [recap.Change("down", "A", "M", "Aman", "Habis")])
         text, _ = recap.render(END, changes, samples)
-        self.assertIn("21/12/2026 12:08:59 → 21/12/2026 18.00", text)
+        self.assertIn("21/12/2026  ·  12:08 – 18.00 WIB", text)
         csv_data = recap.export_csv(END, changes, samples).getvalue().decode("utf-8-sig")
         self.assertIn("21/12/2026 12:08:59", csv_data)
         self.assertNotIn("20/12/2026", csv_data)
@@ -142,7 +143,7 @@ class RecapTests(TestCase):
         with patch.object(database, "daily_stock_closes", return_value=closes({"A": "Habis"}, {"A": "Ready"})):
             changes, samples = recap._closed_period(END)
         self.assertEqual(changes[0].before, "Habis")
-        self.assertIn("20/12/2026 18.00 → 21/12/2026 18.00", recap.render(END, changes, samples)[0])
+        self.assertIn("20–21 Des 2026  ·  18.00 WIB", recap.render(END, changes, samples)[0])
         self.opening.assert_called_once()
 
     def test_initial_menu_before_six(self):
@@ -222,3 +223,38 @@ class RecapTests(TestCase):
                 recap.run_evening_worker(bot)
         deliver.assert_called_once_with(bot, END)
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [4, 86400])
+
+    def test_mobile_layout_groups_same_transition_and_preserves_distinct_sizes(self):
+        base = "(Family) Sasmita Dad Pendek Cool Mint SIZE Size "
+        old = {base + "M": "Ready", base + "XL": "Ready", base + "L": "Aman"}
+        new = {base + "M": "Habis", base + "XL": "Habis", base + "L": "Ready"}
+        changes = recap.compare(old, new)
+        text, markup = recap.render(END, changes, SAMPLES)
+        self.assertNotIn("(Family)", text)
+        self.assertEqual(text.count("Ready → ❌ Habis"), 1)
+        self.assertIn("<b>Sasmita Dad Pendek</b> · Cool Mint  —  <s>M, XL</s>", text)
+        self.assertIn("Aman → ⚠️ Ready", text)
+        self.assertIn("Cool Mint  —  <b>L</b>", text)
+        self.assertEqual(text.count("<blockquote>"), 2)
+        self.assertNotIn("Halaman", text)
+        self.assertIn("CSV", markup.to_json())
+        self.assertEqual(len(recap.export_csv(END, changes).getvalue().splitlines()), 4)
+
+    def test_different_categories_with_same_name_stay_distinguishable(self):
+        rows = [recap.Change("up", f"({category}) A & B", "M", "Habis", "Ready")
+                for category in ("Family", "Couple")]
+        text, _ = recap.render(END, rows, SAMPLES)
+        for category in ("Family", "Couple"):
+            self.assertIn(f"({category}) A &amp; B", text)
+
+    def test_long_groups_keep_balanced_html_and_no_duplicate_sizes(self):
+        changes = [recap.Change("down", "Example", str(i), "Aman", "Habis") for i in range(300)]
+        pages = recap._pages(changes)
+        self.assertGreater(len(pages), 1)
+        for page in pages:
+            self.assertEqual(page.count("<blockquote>"), page.count("</blockquote>"))
+            self.assertEqual(page.count("<s>"), page.count("</s>"))
+            self.assertIn("Aman → ❌ Habis", page)
+        sizes = [size for page in pages for labels in re.findall(r"<s>(.*?)</s>", page)
+                 for size in labels.split(", ")]
+        self.assertEqual(sizes, [str(i) for i in range(300)])

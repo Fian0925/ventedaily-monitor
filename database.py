@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import requests
@@ -25,10 +26,35 @@ session.headers.update(headers)
 # Table: stock_snapshot (id TEXT PRIMARY KEY, data JSONB, updated_at TIMESTAMPTZ)
 # =====================================================================
 
+# save_stock_cycle tests the previous version and inserts events in the same
+# transaction. Replaying that exact version cannot write the same events twice.
+_REPLAY_SAFE_RPC = {"save_stock_cycle", "get_mini_watchlist", "monitor_plan_offers"}
+
+
+def _request_json(method, path, *, retry, timeout=15, **kwargs):
+    for attempt in range(2):
+        try:
+            response = method(f"{SUPABASE_URL}/{path}", timeout=(6, timeout), **kwargs)
+            response.raise_for_status()
+            return response.json()
+        except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if isinstance(exc, requests.HTTPError) and status not in {502, 503, 504}:
+                raise
+            print(f"[Supabase] {path} attempt {attempt + 1}: {type(exc).__name__} {status or ''}")
+            if not retry or attempt:
+                # Do not expose the project host or a request URL in Telegram.
+                if not retry:
+                    raise requests.ConnectionError(
+                        "Respons server belum diterima. Periksa status terakhir sebelum mengulang."
+                    ) from exc
+                raise requests.ConnectionError("Server data belum merespons. Coba lagi sebentar.") from exc
+            time.sleep(2)
+
+
 def call_rpc(name, payload):
-    response = session.post(f"{SUPABASE_URL}/rpc/{name}", json=payload, timeout=30)
-    response.raise_for_status()
-    return response.json()
+    return _request_json(session.post, f"rpc/{name}", json=payload, timeout=30,
+                         retry=name in _REPLAY_SAFE_RPC)
 
 
 def save_snapshot(data, expected_updated_at, events):
@@ -40,13 +66,10 @@ def save_snapshot(data, expected_updated_at, events):
 
 
 def read_snapshot(snapshot_id="latest"):
-    response = session.get(
-        f"{SUPABASE_URL}/stock_snapshot",
+    rows = _request_json(
+        session.get, "stock_snapshot", retry=True,
         params={"id": f"eq.{snapshot_id}", "select": "data,updated_at"},
-        timeout=15,
     )
-    response.raise_for_status()
-    rows = response.json()
     return rows[0] if rows else None
 
 
@@ -147,9 +170,7 @@ def recap_accounts():
     # Read only the access fields. Keyset pagination avoids the REST row cap.
     params = {"select": "chat_id,role,plan_type,valid_until", "order": "chat_id.asc", "limit": 500}
     while True:
-        response = session.get(f"{SUPABASE_URL}/user_settings", params=params, timeout=15)
-        response.raise_for_status()
-        rows = response.json()
+        rows = _request_json(session.get, "user_settings", retry=True, params=params)
         if not rows:
             return
         yield from rows
@@ -174,13 +195,11 @@ def claim_daily_recap(chat_id, day):
 
 
 def daily_stock_closes(start, end):
-    response = session.get(
-        f"{SUPABASE_URL}/daily_stock_closes",
+    rows = _request_json(
+        session.get, "daily_stock_closes", retry=True,
         params={"close_date": f"in.({start},{end})", "select": "close_date,sampled_at,stocks"},
-        timeout=15,
     )
-    response.raise_for_status()
-    return {row["close_date"]: row for row in response.json() if row.get("stocks")}
+    return {row["close_date"]: row for row in rows if row.get("stocks")}
 
 
 def get_events(event_type=None, days=1, specific_date=None):

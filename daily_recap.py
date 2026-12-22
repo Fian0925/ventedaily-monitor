@@ -3,7 +3,7 @@ import csv
 import io
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -13,12 +13,14 @@ import requests
 from telebot import apihelper, types
 
 import database
-from commands import SIZE_ORDER, WIB, _is_user_active, is_defect_variant, split_product_size
+from commands import (
+    SIZE_ORDER, WIB, _is_user_active, is_defect_variant, split_product_color, split_product_size,
+)
 
 RANK = {"Habis": 0, "Ready": 1, "Aman": 2}
 ICONS = {"Habis": "❌", "Ready": "⚠️", "Aman": "✅"}
 GROUPS = {
-    "down": "🔻 Berkurang", "up": "🔺 Bertambah",
+    "down": "↓ Berkurang", "up": "↑ Bertambah",
     "new": "🆕 Varian baru", "check": "🔎 Perlu dicek",
 }
 DAY = timedelta(days=1)
@@ -76,25 +78,80 @@ def compare(first, last):
     return sorted(changes, key=order)
 
 
+def _short_product(product):
+    return re.sub(r"^\([^()]+\)\s+(?=\S)", "", product, count=1)
+
+
+def _product_line(product, sizes, sold_out, ambiguous):
+    base = product if _short_product(product).casefold() in ambiguous else _short_product(product)
+    model, color = split_product_color(base)
+    line = f"<b>{escape(model[:180])}</b>"
+    if color:
+        line += f" · {escape(color)}"
+    if sizes != ["-"]:
+        labels = escape(", ".join(size[:40] for size in sizes))
+        line += f"  —  <s>{labels}</s>" if sold_out else f"  —  <b>{labels}</b>"
+    return line
+
+
+def _section_title(group, old, new, count):
+    if group == "check":
+        title = f"{old} → 🔎 Perlu dicek"
+    else:
+        title = f"{old or 'Baru'} → {ICONS[new]} {new}"
+    return f"<b>{title}</b>  ·  {count} varian"
+
+
 def _pages(changes):
-    pages, lines = [], []
-    previous = None
+    # One heading per transition. Within it each product/color has one size list.
+    sections = defaultdict(lambda: defaultdict(list))
+    names = defaultdict(set)
     for row in changes:
-        base = escape(row.product[:180])
-        size = escape(row.size[:40])
-        old = f"{ICONS[row.before]} {row.before}" if row.before else "Baru"
-        new = f"{ICONS[row.after]} {row.after}" if row.after else "Tidak di katalog"
-        detail = (f"<b>{size}</b>  " if size != "-" else "") + f"{old} → {new}"
-        if len(lines) >= 24 or sum(map(len, lines)) + len(base) + len(detail) > 3000:
-            pages.append("\n".join(lines))
-            lines, previous = [], None
-        if previous is None or previous.group != row.group:
-            lines.append(f"\n<b>{GROUPS[row.group]}</b>")
-        if previous is None or (previous.group, previous.product) != (row.group, row.product):
-            lines.append(f"<b>{base}</b>")
-        lines.append(detail)
-        previous = row
-    return pages + ["\n".join(lines)]
+        names[_short_product(row.product).casefold()].add(row.product.casefold())
+        sections[row.group, row.before, row.after][row.product].append(row.size)
+    ambiguous = {name for name, originals in names.items() if len(originals) > 1}
+
+    def order(key):
+        group, old, new = key
+        return tuple(GROUPS).index(group), RANK.get(new, 3), RANK.get(old, -1)
+
+    pages, blocks, rows_used = [], [], 0
+    for key in sorted(sections, key=order):
+        products = sections[key]
+        title = _section_title(*key, sum(map(len, products.values())))
+        lines = []
+        for product, sizes in sorted(products.items(), key=lambda item: _short_product(item[0]).casefold()):
+            # Bound exceptional lists without splitting Telegram formatting tags.
+            for i in range(0, len(sizes), 8):
+                line = _product_line(product, sizes[i:i + 8], key[2] == "Habis", ambiguous)
+                if lines and (len(lines) >= 13 or sum(map(len, lines)) + len(line) > 3000):
+                    blocks.append((title, lines))
+                    lines = []
+                lines.append(line)
+        blocks.append((title, lines))
+
+    page = []
+    for heading, lines in blocks:
+        block = heading + "\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+        if page and (rows_used + len(lines) + 2 > 20 or len("\n\n".join(page)) + len(block) > 3400):
+            pages.append("\n\n".join(page))
+            page, rows_used = [], 0
+        page.append(block)
+        rows_used += len(lines) + 2
+    return pages + ["\n\n".join(page)]
+
+
+def _period(day, samples):
+    if samples[0].date() == day:
+        return f"{day:%d/%m/%Y}  ·  {samples[0]:%H:%M} – 18.00 WIB"
+    start = day - DAY
+    months = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
+    left = str(start.day)
+    if start.month != day.month:
+        left += f" {months[start.month - 1]}"
+    if start.year != day.year:
+        left += f" {start.year}"
+    return f"{left}–{day.day} {months[day.month - 1]} {day.year}  ·  18.00 WIB"
 
 
 def _opening_label(day, samples):
@@ -105,19 +162,16 @@ def _opening_label(day, samples):
 
 def render(day, changes, samples, mode="all", page=0):
     counts = Counter(item.group for item in changes)
-    header = [
-        "📊 <b>Rekap pertama</b>" if samples[0].date() == day else "📊 <b>Rekap Harian</b>",
-        f"{_opening_label(day, samples)} → {day:%d/%m/%Y} 18.00 WIB",
-        f"<i>Stok terakhir tercatat pukul {samples[0]:%H:%M} dan {samples[1]:%H:%M} WIB.</i>",
-    ]
+    title = "Rekap pertama" if samples[0].date() == day else "Rekap Harian"
+    header = [f"📊 <b>{title}</b>  ·  {len(changes)} varian", _period(day, samples)]
+    footer = f"<i>Data pukul {samples[0]:%H:%M} dan {samples[1]:%H:%M} WIB</i>"
     if not changes:
-        return "\n".join(header + ["", "Tidak ada perbedaan stok pada kedua waktu tersebut."]), None
-    header.append(f"🔻 Berkurang <b>{counts['down']}</b>   🔺 Bertambah <b>{counts['up']}</b>")
+        return "\n".join(header + ["", "Tidak ada perbedaan stok pada kedua waktu tersebut.", "", footer]), None
+    header.append(f"↓ <b>{counts['down']}</b> Berkurang     ↑ <b>{counts['up']}</b> Bertambah")
     if counts["new"] or counts["check"]:
         header.append(f"🆕 Varian baru {counts['new']}   🔎 Perlu dicek {counts['check']}")
     if counts["check"]:
-        header.append("<i>Varian yang hilang dari katalog belum tentu habis.</i>")
-    header.append("━━━━━━━━━━━━━━━━━━━━━")
+        footer = "<i>Hilang dari katalog belum tentu habis.</i>\n" + footer
     pages = _pages([item for item in changes if mode in ("all", item.group)])
     page = min(page, len(pages) - 1)
     if len(pages) > 1:
@@ -140,7 +194,7 @@ def render(day, changes, samples, mode="all", page=0):
             filters.insert(0, button("Semua", "all"))
         keyboard.add(*filters)
     keyboard.row(button("📥 Unduh semua (CSV)", "csv"))
-    return "\n".join(header) + "\n" + pages[page], keyboard
+    return "\n".join(header) + "\n\n" + pages[page] + "\n\n" + footer, keyboard
 
 
 def export_csv(day, changes, samples=None):

@@ -372,5 +372,70 @@ class PaymentRegressionTests(unittest.TestCase):
         self.assertIn("admin_notified_at", write.call_args_list[3].args[1])
 
 
+class StockTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(monitor, "_last_stock_warning", None))
+        self.sleep = self.enterContext(patch.object(database.time, "sleep"))
+        self.admin = self.enterContext(patch.object(monitor, "send_admin_message"))
+        self.broadcast = self.enterContext(patch.object(monitor, "broadcast_telegram_message"))
+        self.old = {"Test SIZE M": {"stock": "Aman", "harga": "Rp 10.000"}}
+        self.new = {"Test SIZE M": {"stock": "Habis", "harga": "Rp 10.000"}}
+        self.enterContext(patch.object(monitor, "fetch_all", return_value=self.new))
+        self.read = self.enterContext(patch.object(database.session, "get"))
+        self.read.return_value.json.return_value = [{"data": self.old, "updated_at": "v1"}]
+        self.write = self.enterContext(patch.object(database.session, "post"))
+
+    def test_retry_with_original_version_only_broadcasts_on_confirmed_save(self):
+        success = Mock()
+        success.json.return_value = True
+        self.write.side_effect = [requests.ReadTimeout("secret host"), success]
+        monitor.job()
+        self.assertEqual(self.write.call_count, 2)
+        self.assertEqual(self.write.call_args_list[0], self.write.call_args_list[1])
+        self.assertEqual(self.write.call_args.kwargs["json"]["p_expected_updated_at"], "v1")
+        self.broadcast.assert_called_once()
+        self.assertNotIn("secret host", str(self.admin.call_args_list))
+
+    def test_response_lost_after_commit_cannot_duplicate_alerts(self):
+        stale = Mock()
+        stale.json.return_value = False
+        self.write.side_effect = [requests.ReadTimeout(), stale]
+        monitor.job()
+        self.assertEqual(self.write.call_count, 2)
+        self.broadcast.assert_not_called()
+        self.admin.assert_not_called()
+
+    def test_outage_alert_is_sanitized_throttled_and_resets_on_success(self):
+        self.read.side_effect = requests.ReadTimeout("HTTPSConnectionPool secret host")
+        monitor.job()
+        monitor.job()
+        self.assertEqual(self.read.call_count, 4)
+        self.admin.assert_called_once()
+        text = self.admin.call_args.args[0]
+        self.assertIn("/status", text)
+        self.assertNotIn("secret host", text)
+        self.write.assert_not_called()
+        self.read.side_effect = None
+        self.write.return_value.json.return_value = False
+        monitor.job()
+        self.write.side_effect = requests.ReadTimeout("secret host")
+        monitor.job()
+        self.assertEqual(self.admin.call_count, 2)
+        self.broadcast.assert_not_called()
+
+    def test_payments_and_non_transient_rejections_are_not_replayed(self):
+        self.write.side_effect = requests.ReadTimeout("secret host")
+        with self.assertRaises(requests.ConnectionError) as caught:
+            database.call_rpc("approve_monitor_payment", {})
+        self.assertNotIn("secret host", str(caught.exception))
+        self.write.assert_called_once()
+        forbidden = requests.Response()
+        forbidden.status_code = 403
+        self.read.return_value = forbidden
+        with self.assertRaises(requests.HTTPError):
+            database.read_snapshot()
+        self.read.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

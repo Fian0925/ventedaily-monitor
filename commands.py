@@ -222,7 +222,7 @@ def _ordered_sizes(sizes_dict):
 
 
 PRODUCT_COLORS = sorted((
-    'Dusty Pink', 'Baby Pink', 'Baby Blue', 'Cool Mint', 'Deep Red',
+    'Coffee Latte', 'Light Sage', 'Dusty Pink', 'Baby Pink', 'Baby Blue', 'Cool Mint', 'Deep Red',
     'Dark Grey', 'Light Grey', 'Army Green', 'Soft Pink', 'Hot Pink',
     'Dusty Purple', 'Cream Gold', 'Dark Brown', 'Dark Choco',
     'Idul Fitri', 'Light Brown', 'Broken White', 'Off White', 'Sage Green',

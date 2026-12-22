@@ -435,7 +435,11 @@ def compare_data(old_data, new_data):
     return messages, total_changes, events
 
 
+_last_stock_warning = None
+
+
 def job():
+    global _last_stock_warning
     from datetime import timezone, timedelta
     wib = timezone(timedelta(hours=7))
     now_str = datetime.now(wib).strftime('%H:%M:%S WIB')
@@ -456,7 +460,9 @@ def job():
 
         messages, total_changes, events = compare_data(old_data, new_data) if old_data else ([], 0, [])
         expected_updated_at = snapshot["updated_at"] if snapshot else None
-        if not database.save_snapshot(new_data, expected_updated_at, events):
+        saved = database.save_snapshot(new_data, expected_updated_at, events)
+        _last_stock_warning = None
+        if not saved:
             print(f"[{now_str}] Snapshot sudah diperbarui oleh siklus lain.")
             return
 
@@ -476,14 +482,26 @@ def job():
         else:
             print(f"[{now_str}] Job OK: {total_changes} perubahan. Snapshot: {len(old_data)}→{len(new_data)}")
 
-    except Exception as e:
-        print(f"Error during job execution: {e}")
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        print(f"[{now_str}] Stock sync unavailable: {type(exc).__name__}")
+        now = time.monotonic()
+        if _last_stock_warning is None or now - _last_stock_warning >= 1800:
+            _last_stock_warning = now
+            send_admin_message(
+                "⚠️ <b>Pembaruan stok tertunda</b>\n"
+                "Koneksi ke Supabase belum stabil. "
+                f"Bot akan mengecek lagi dalam {config.CHECK_INTERVAL} menit.\n"
+                "Ketik /status untuk melihat waktu pembaruan terakhir."
+            )
+    except Exception as exc:
         import traceback
         traceback.print_exc()
-        try:
-            send_admin_message(f"⚠️ [{now_str}] <b>ERROR job():</b>\n<code>{e}</code>")
-        except:
-            pass
+        print(f"[{now_str}] Stock job failed: {type(exc).__name__}")
+        send_admin_message(
+            f"⚠️ [{now_str}] Pembaruan stok belum berhasil. "
+            "Cek log Render jika masalah berlanjut."
+        )
+
 
 def rekap_harian_job():
     """Kirim rekap perubahan stok harian ke semua user aktif. Dijadwalkan jam 08:00 WIB."""
@@ -680,7 +698,7 @@ def run_scheduler():
             import traceback
             traceback.print_exc()
             try:
-                send_admin_message(f"⚠️ <b>Scheduler Error</b>\n<code>{e}</code>\nBot tetap berjalan.")
+                send_admin_message("⚠️ Salah satu tugas terjadwal gagal. Bot tetap berjalan. Cek log Render.")
             except:
                 pass
         time.sleep(1)
